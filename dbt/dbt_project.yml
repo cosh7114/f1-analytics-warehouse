@@ -1,0 +1,13 @@
+name: f1_warehouse
+version: "1.0.0"
+config-version: 2
+profile: f1
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+
+models:
+  f1_warehouse:
+    staging:
+      +materialized: view
+      +schema: staging

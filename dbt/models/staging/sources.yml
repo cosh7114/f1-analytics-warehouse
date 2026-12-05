@@ -10,3 +10,7 @@ sources:
       - name: pit_stops
       - name: driver_standings
       - name: constructor_standings
+      - name: fastf1_laps
+      - name: fastf1_weather
+      - name: fastf1_race_control
+      - name: fastf1_track_status

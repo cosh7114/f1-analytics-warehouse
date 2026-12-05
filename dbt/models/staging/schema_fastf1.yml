@@ -1,0 +1,50 @@
+version: 2
+
+models:
+  - name: stg_fastf1_laps
+    columns:
+      - name: lap_id
+        tests: [unique, not_null]
+      - name: race_id
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_races')
+                field: race_id
+
+  - name: stg_fastf1_weather
+    columns:
+      - name: weather_id
+        tests: [unique, not_null]
+      - name: race_id
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_races')
+                field: race_id
+
+  - name: stg_fastf1_race_control
+    columns:
+      - name: message_id
+        tests: [unique, not_null]
+      - name: race_id
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_races')
+                field: race_id
+
+  - name: stg_fastf1_track_status
+    columns:
+      - name: status_id
+        tests: [unique, not_null]
+      - name: race_id
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_races')
+                field: race_id

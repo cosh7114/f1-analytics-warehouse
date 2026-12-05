@@ -10,7 +10,7 @@ This document explains every line of every script in the project, so you can bui
 Jolpica F1 API
    |
    v
-ingestion/jolpica.py and jolpica_extra.py  (EXTRACT: download JSON for results, qualifying, sprints, pit stops, standings)
+ingestion/jolpica.py, jolpica_extra.py, fastf1_extract.py  (EXTRACT: results, qualifying, sprints, pit stops, standings, laps, tyres, weather, flags)
    |
    v
 data/raw/<table>/*.json
@@ -40,7 +40,9 @@ f1-analytics-warehouse/
 |-- ingestion/
 |   |-- jolpica.py
 |   |-- jolpica_extra.py
-|   `-- load_to_duckdb.py
+|   |-- load_to_duckdb.py
+|   |-- fastf1_extract.py
+|   `-- load_fastf1_to_duckdb.py
 |-- dbt/
 |   |-- dbt_project.yml
 |   |-- profiles.yml
@@ -444,7 +446,378 @@ LOAD step. Now loads all six raw tables with one loop instead of one hand-writte
 | 21 | `n = con.execute(f"SELECT COUNT(*) FROM raw.{table}").fetchone()[0]` | Counts the rows just loaded. fetchone() returns the first result row as a tuple, and [0] takes its first value. |
 | 22 | `print(f"raw.{table}: {n} rows")` | Prints a check, for example raw.race_results: 173 rows. |
 
-## 5. dbt project settings: dbt/dbt_project.yml
+## 5. The FastF1 extractor: ingestion/fastf1_extract.py
+
+**File:** `ingestion/fastf1_extract.py`
+
+EXTRACT step for lap-by-lap timing, tyre compound and age, weather, flags and safety cars (race control messages) and track status, for every race from 2018 to 2025. Unlike the Jolpica scripts it uses a library instead of web requests, saves Parquet instead of JSON, and can be run for a single race to test (python ingestion/fastf1_extract.py --season 2024 --round 1).
+
+```python
+  1  import argparse
+  2  import json
+  3  import logging
+  4  import pathlib
+  5  import time
+  6  
+  7  import fastf1
+  8  import pandas as pd
+  9  
+ 10  RAW = pathlib.Path("data/raw")
+ 11  OUT = RAW / "fastf1"
+ 12  CACHE = pathlib.Path("data/cache/fastf1")
+ 13  SEASONS = range(2018, 2026)
+ 14  PAUSE = 2  # seconds between races
+ 15  TABLES = ["laps", "weather", "race_control", "track_status"]
+ 16  
+ 17  LAP_COLUMNS = {
+ 18      "Driver": "driver_code",
+ 19      "DriverNumber": "driver_number",
+ 20      "Team": "team_name",
+ 21      "LapNumber": "lap_number",
+ 22      "Stint": "stint_number",
+ 23      "Compound": "compound",
+ 24      "TyreLife": "tyre_age_laps",
+ 25      "FreshTyre": "fresh_tyre",
+ 26      "Position": "position",
+ 27      "TrackStatus": "track_status",
+ 28      "IsAccurate": "is_accurate",
+ 29      "Deleted": "is_deleted",
+ 30      "IsPersonalBest": "is_personal_best",
+ 31      "SpeedI1": "speed_i1_kmh",
+ 32      "SpeedI2": "speed_i2_kmh",
+ 33      "SpeedFL": "speed_finish_kmh",
+ 34      "SpeedST": "speed_trap_kmh",
+ 35  }
+ 36  LAP_TIME_COLUMNS = {
+ 37      "LapTime": "lap_time_seconds",
+ 38      "Sector1Time": "sector1_seconds",
+ 39      "Sector2Time": "sector2_seconds",
+ 40      "Sector3Time": "sector3_seconds",
+ 41      "PitOutTime": "pit_out_session_seconds",
+ 42      "PitInTime": "pit_in_session_seconds",
+ 43      "LapStartTime": "lap_start_session_seconds",
+ 44      "Time": "lap_end_session_seconds",
+ 45  }
+ 46  WEATHER_COLUMNS = {
+ 47      "AirTemp": "air_temp_c",
+ 48      "TrackTemp": "track_temp_c",
+ 49      "Humidity": "humidity_pct",
+ 50      "Pressure": "pressure_mbar",
+ 51      "Rainfall": "is_raining",
+ 52      "WindSpeed": "wind_speed_ms",
+ 53      "WindDirection": "wind_direction_deg",
+ 54  }
+ 55  WEATHER_TIME_COLUMNS = {"Time": "session_seconds"}
+ 56  MESSAGE_COLUMNS = {
+ 57      "Time": "message_time",
+ 58      "Category": "category",
+ 59      "Message": "message",
+ 60      "Status": "status",
+ 61      "Flag": "flag",
+ 62      "Scope": "scope",
+ 63      "Sector": "sector",
+ 64      "RacingNumber": "driver_number",
+ 65      "Lap": "lap_number",
+ 66  }
+ 67  STATUS_COLUMNS = {"Status": "status_code", "Message": "status_message"}
+ 68  STATUS_TIME_COLUMNS = {"Time": "session_seconds"}
+ 69  
+ 70  
+ 71  def races_for(season: int) -> list:
+ 72      """Read (round, date) for each race from the results file we already have."""
+ 73      races = json.loads((RAW / "results" / f"{season}.json").read_text())
+ 74      return [(int(race["round"]), race["date"]) for race in races]
+ 75  
+ 76  
+ 77  def fastf1_round(schedule: pd.DataFrame, race_date: str) -> int:
+ 78      """Find FastF1's round number for a race by matching dates (within one day)."""
+ 79      race_days = pd.to_datetime(schedule["Session5DateUtc"]).dt.normalize()
+ 80      gaps = (race_days - pd.Timestamp(race_date)).abs()
+ 81      best = gaps.idxmin()
+ 82      if gaps[best] > pd.Timedelta(days=1):
+ 83          raise ValueError(f"no FastF1 event within a day of {race_date}")
+ 84      return int(schedule.loc[best, "RoundNumber"])
+ 85  
+ 86  
+ 87  def tidy(frame: pd.DataFrame, columns: dict, time_columns: dict, keys: dict) -> pd.DataFrame:
+ 88      """Keep and rename the columns we want, convert times to seconds, add key columns."""
+ 89      out = pd.DataFrame(index=range(len(frame)))
+ 90      for key, value in keys.items():
+ 91          out[key] = value
+ 92      for source, target in columns.items():
+ 93          if source in frame:
+ 94              out[target] = frame[source].to_numpy()
+ 95      for source, target in time_columns.items():
+ 96          if source in frame:
+ 97              out[target] = frame[source].dt.total_seconds().to_numpy()
+ 98      for column in out.select_dtypes(include="object").columns:
+ 99          out[column] = out[column].astype("string")
+100      return out
+101  
+102  
+103  def save(df: pd.DataFrame, table: str, tag: str) -> None:
+104      """Write one table for one race as a Parquet file."""
+105      folder = OUT / table
+106      folder.mkdir(parents=True, exist_ok=True)
+107      df.to_parquet(folder / f"{tag}.parquet", index=False)
+108  
+109  
+110  def already_done(tag: str) -> bool:
+111      """True when all four files for this race exist."""
+112      return all((OUT / table / f"{tag}.parquet").exists() for table in TABLES)
+113  
+114  
+115  def process_race(season: int, rnd: int, race_date: str, schedule: pd.DataFrame) -> None:
+116      """Download one race and save its laps, weather, race control messages and track status."""
+117      tag = f"{season}_{rnd:02d}"
+118      if already_done(tag):
+119          return
+120      session = fastf1.get_session(season, fastf1_round(schedule, race_date), "R")
+121      session.load(laps=True, telemetry=False, weather=True, messages=True)
+122      keys = {"race_id": season * 100 + rnd, "season": season, "round": rnd}
+123      parts = {
+124          "laps": (session.laps, LAP_COLUMNS, LAP_TIME_COLUMNS),
+125          "weather": (session.weather_data, WEATHER_COLUMNS, WEATHER_TIME_COLUMNS),
+126          "race_control": (session.race_control_messages, MESSAGE_COLUMNS, {}),
+127          "track_status": (session.track_status, STATUS_COLUMNS, STATUS_TIME_COLUMNS),
+128      }
+129      for table, (frame, columns, time_columns) in parts.items():
+130          save(tidy(frame, columns, time_columns, keys), table, tag)
+131      print(f"  saved {tag}: {len(session.laps)} laps")
+132  
+133  
+134  def main() -> None:
+135      parser = argparse.ArgumentParser(description="Download FastF1 lap, weather and race control data.")
+136      parser.add_argument("--season", type=int, help="only this season")
+137      parser.add_argument("--round", type=int, help="only this round (use with --season)")
+138      args = parser.parse_args()
+139  
+140      logging.getLogger("fastf1").setLevel(logging.WARNING)
+141      CACHE.mkdir(parents=True, exist_ok=True)
+142      OUT.mkdir(parents=True, exist_ok=True)
+143      fastf1.Cache.enable_cache(str(CACHE))
+144  
+145      seasons = [args.season] if args.season else SEASONS
+146      failures = []
+147      for season in seasons:
+148          print(season)
+149          schedule = fastf1.get_event_schedule(season, include_testing=False)
+150          for rnd, race_date in races_for(season):
+151              if args.round and rnd != args.round:
+152                  continue
+153              try:
+154                  process_race(season, rnd, race_date, schedule)
+155              except Exception as err:
+156                  print(f"  FAILED {season} round {rnd}: {err}")
+157                  failures.append(f"{season}_{rnd:02d}: {err}")
+158              time.sleep(PAUSE)
+159  
+160      if failures:
+161          (OUT / "failures.txt").write_text("\n".join(failures) + "\n")
+162          print(f"{len(failures)} races failed. See {OUT / 'failures.txt'}. Run again to retry them.")
+163  
+164  
+165  if __name__ == "__main__":
+166      main()
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `import argparse` | Built-in module for reading options typed after the script name, like --season 2024. |
+| 2 | `import json` | Reads and writes JSON. |
+| 3 | `import logging` | Built-in module. We use it to turn down FastF1's chatty messages. |
+| 4 | `import pathlib` | Paths as objects. |
+| 5 | `import time` | For pauses. |
+| 7 | `import fastf1` | The FastF1 library (installed with pip install fastf1). It downloads F1 timing data and hands it to us as pandas tables. |
+| 8 | `import pandas as pd` | pandas, the standard Python library for working with tables (called DataFrames). 'as pd' is a nickname so we can type pd instead of pandas. |
+| 10 | `RAW = pathlib.Path("data/raw")` | The root folder of all raw downloads. |
+| 11 | `OUT = RAW / "fastf1"` | Where the FastF1 files will be saved. |
+| 12 | `CACHE = pathlib.Path("data/cache/fastf1")` | FastF1 keeps a local copy of everything it downloads here, so re-runs are fast and kind to the servers. It sits under data/, which Git ignores. It can grow to several hundred megabytes. |
+| 13 | `SEASONS = range(2018, 2026)` | The seasons to fetch (2018 to 2025). FastF1 timing data starts in 2018. |
+| 14 | `PAUSE = 2  # seconds between races` | Seconds to wait between races. |
+| 15 | `TABLES = ["laps", "weather", "race_control", "track_status"]` | The four tables we save for every race. |
+| 17 | `LAP_COLUMNS = {` | A dictionary mapping FastF1's column names (left) to our snake_case names (right). Only the columns listed here are kept. |
+| 18 | `"Driver": "driver_code",` | Driver abbreviation such as VER. It matches dim_driver.driver_code, which is how we will join laps to drivers. |
+| 19 | `"DriverNumber": "driver_number",` | The car number. |
+| 20 | `"Team": "team_name",` | Team name as FastF1 spells it. It is a name, not an id, so we will reach teams through the driver instead. |
+| 21 | `"LapNumber": "lap_number",` | Lap number within the race. |
+| 22 | `"Stint": "stint_number",` | Which tyre stint the lap belongs to (1 is the first set of tyres). |
+| 23 | `"Compound": "compound",` | Tyre type: SOFT, MEDIUM, HARD, INTERMEDIATE or WET. |
+| 24 | `"TyreLife": "tyre_age_laps",` | Laps run on this set of tyres, including this one. Tyre age is the key ingredient of tyre degradation. |
+| 25 | `"FreshTyre": "fresh_tyre",` | Whether the set of tyres was new when fitted. |
+| 26 | `"Position": "position",` | Running position at the end of the lap. |
+| 27 | `"TrackStatus": "track_status",` | Code showing track conditions during the lap (clear, yellow flag, safety car and so on). |
+| 28 | `"IsAccurate": "is_accurate",` | FastF1's own check that the lap and sector times are reliable. Filter on it before analysing pace. |
+| 29 | `"Deleted": "is_deleted",` | True if race control deleted the lap time, for example for exceeding track limits. |
+| 30 | `"IsPersonalBest": "is_personal_best",` | True if it was the driver's best lap so far. |
+| 31 | `"SpeedI1": "speed_i1_kmh",` | Speed at the first intermediate timing point, in km/h. |
+| 32 | `"SpeedI2": "speed_i2_kmh",` | Speed at the second intermediate timing point. |
+| 33 | `"SpeedFL": "speed_finish_kmh",` | Speed at the finish line. |
+| 34 | `"SpeedST": "speed_trap_kmh",` | Speed-trap speed, measured at the fastest point of the lap. |
+| 35 | `}` | Ends the dictionary. |
+| 36 | `LAP_TIME_COLUMNS = {` | A second dictionary for columns that hold durations. They are kept apart because they must be converted to seconds. |
+| 37 | `"LapTime": "lap_time_seconds",` | The lap time. |
+| 38 | `"Sector1Time": "sector1_seconds",` | Sector 1 time. |
+| 39 | `"Sector2Time": "sector2_seconds",` | Sector 2 time. |
+| 40 | `"Sector3Time": "sector3_seconds",` | Sector 3 time. |
+| 41 | `"PitOutTime": "pit_out_session_seconds",` | Session clock when the car left the pits (empty on most laps). |
+| 42 | `"PitInTime": "pit_in_session_seconds",` | Session clock when the car entered the pits (empty on most laps). |
+| 43 | `"LapStartTime": "lap_start_session_seconds",` | Session clock at the start of the lap. |
+| 44 | `"Time": "lap_end_session_seconds",` | Session clock at the end of the lap. |
+| 45 | `}` | Ends the dictionary. |
+| 46 | `WEATHER_COLUMNS = {` | Mapping for the weather readings, which are taken roughly every minute. |
+| 47 | `"AirTemp": "air_temp_c",` | Air temperature in degrees Celsius. |
+| 48 | `"TrackTemp": "track_temp_c",` | Track surface temperature. Grip and tyre wear depend heavily on it. |
+| 49 | `"Humidity": "humidity_pct",` | Relative humidity in percent. |
+| 50 | `"Pressure": "pressure_mbar",` | Air pressure. |
+| 51 | `"Rainfall": "is_raining",` | True if it was raining at that reading. |
+| 52 | `"WindSpeed": "wind_speed_ms",` | Wind speed. |
+| 53 | `"WindDirection": "wind_direction_deg",` | Wind direction in degrees. |
+| 54 | `}` | Ends the dictionary. |
+| 55 | `WEATHER_TIME_COLUMNS = {"Time": "session_seconds"}` | How far into the session the reading was taken, as a duration. It will become seconds. |
+| 56 | `MESSAGE_COLUMNS = {` | Mapping for the race control message log: flags, safety cars, investigations and penalties. |
+| 57 | `"Time": "message_time",` | The real clock time of the message. |
+| 58 | `"Category": "category",` | The kind of message, such as Flag, SafetyCar or Drs. |
+| 59 | `"Message": "message",` | The message text, for example a yellow flag in a sector. |
+| 60 | `"Status": "status",` | A status such as CLEAR or DISABLED, where relevant. |
+| 61 | `"Flag": "flag",` | The flag colour, where relevant (GREEN, YELLOW, RED, CHEQUERED...). |
+| 62 | `"Scope": "scope",` | Whether it applies to the track, a sector or a driver. |
+| 63 | `"Sector": "sector",` | The track sector concerned, if any. |
+| 64 | `"RacingNumber": "driver_number",` | The number of the car the message is about, if any. |
+| 65 | `"Lap": "lap_number",` | The lap number when the message was issued. |
+| 66 | `}` | Ends the dictionary. |
+| 67 | `STATUS_COLUMNS = {"Status": "status_code", "Message": "status_message"}` | Mapping for the track status log: a code and a text such as AllClear, Yellow, SCDeployed, VSCDeployed or Red. |
+| 68 | `STATUS_TIME_COLUMNS = {"Time": "session_seconds"}` | The track status clock, as a duration to convert to seconds. |
+| 71 | `def races_for(season: int) -> list:` | A function that lists each race of a season as a pair of round number and date. |
+| 72 | `"""Read (round, date) for each race from the results file we already have."""` | Docstring. |
+| 73 | `races = json.loads((RAW / "results" / f"{season}.json").read_text())` | Reads the results file we saved earlier and turns the JSON text back into a Python list. This avoids asking any API for information we already have. |
+| 74 | `return [(int(race["round"]), race["date"]) for race in races]` | A list comprehension building one pair for every race. The pair (round, date) is called a tuple. int() turns the round text into a number. |
+| 77 | `def fastf1_round(schedule: pd.DataFrame, race_date: str) -> int:` | FastF1 and Jolpica number their rounds independently, and cancelled races (like Imola 2023) can make the numbers differ. So we match races by DATE instead of trusting round numbers. |
+| 78 | `"""Find FastF1's round number for a race by matching dates (within one day)."""` | Docstring. |
+| 79 | `race_days = pd.to_datetime(schedule["Session5DateUtc"]).dt.normalize()` | Takes the race session date of every event in the FastF1 calendar and, with normalize(), strips the time of day so only the date remains. |
+| 80 | `gaps = (race_days - pd.Timestamp(race_date)).abs()` | Subtracts our race date from every event date, then abs() makes the differences positive. gaps now says how many days apart each event is. |
+| 81 | `best = gaps.idxmin()` | idxmin() gives the row label of the smallest gap, which is the closest event. |
+| 82 | `if gaps[best] > pd.Timedelta(days=1):` | pd.Timedelta(days=1) is a duration of one day. We allow a one-day difference because a late-evening race (like Las Vegas) can fall on different dates in local time and UTC. |
+| 83 | `raise ValueError(f"no FastF1 event within a day of {race_date}")` | If nothing is close enough, stop with a clear message instead of quietly loading the wrong race. |
+| 84 | `return int(schedule.loc[best, "RoundNumber"])` | Looks up FastF1's own round number in the best-matching row. |
+| 87 | `def tidy(frame: pd.DataFrame, columns: dict, time_columns: dict, keys: dict) -> pd.DataFrame:` | A reusable function that turns a raw FastF1 table into the neat table we want. It is used for all four tables. |
+| 88 | `"""Keep and rename the columns we want, convert times to seconds, add key columns."""` | Docstring. |
+| 89 | `out = pd.DataFrame(index=range(len(frame)))` | A new empty table with the same number of rows as the input. We add columns to it one by one. |
+| 90 | `for key, value in keys.items():` | Loop over the key columns (race_id, season, round). |
+| 91 | `out[key] = value` | Add a column holding the same value on every row. |
+| 92 | `for source, target in columns.items():` | Loop over the column mapping: the original name is source and our new name is target. |
+| 93 | `if source in frame:` | Only if FastF1 supplied that column. Older seasons may lack some, and this stops the script crashing. |
+| 94 | `out[target] = frame[source].to_numpy()` | Copy the column across under its new name. to_numpy() copies the values by position, which avoids index-matching surprises. |
+| 95 | `for source, target in time_columns.items():` | Now loop over the duration columns. |
+| 96 | `if source in frame:` | Again, only if the column exists. |
+| 97 | `out[target] = frame[source].dt.total_seconds().to_numpy()` | Converts durations to plain numbers. .dt gives time-specific tools, and total_seconds() turns 0 days 00:01:30.123 into 90.123. |
+| 98 | `for column in out.select_dtypes(include="object").columns:` | Finds columns of mixed 'object' type (usually text with gaps). |
+| 99 | `out[column] = out[column].astype("string")` | Converts them to a proper text type so they save to Parquet reliably, keeping gaps as proper missing values. |
+| 100 | `return out` | Hands back the finished table. |
+| 103 | `def save(df: pd.DataFrame, table: str, tag: str) -> None:` | Saves one table for one race. |
+| 104 | `"""Write one table for one race as a Parquet file."""` | Docstring. |
+| 105 | `folder = OUT / table` | The folder for this table, such as data/raw/fastf1/laps. |
+| 106 | `folder.mkdir(parents=True, exist_ok=True)` | Create it if it does not exist yet. |
+| 107 | `df.to_parquet(folder / f"{tag}.parquet", index=False)` | Writes the table as a Parquet file. Parquet is a compact, typed, column-based format, far smaller and faster than JSON for tables. index=False skips pandas' row-number column. |
+| 110 | `def already_done(tag: str) -> bool:` | Checks whether a race has already been downloaded. |
+| 111 | `"""True when all four files for this race exist."""` | Docstring. |
+| 112 | `return all((OUT / table / f"{tag}.parquet").exists() for table in TABLES)` | all() is True only when every item is True. The part after it is a generator expression: for each table, does that file exist? |
+| 115 | `def process_race(season: int, rnd: int, race_date: str, schedule: pd.DataFrame) -> None:` | Downloads and saves one race. |
+| 116 | `"""Download one race and save its laps, weather, race control messages and track status."""` | Docstring. |
+| 117 | `tag = f"{season}_{rnd:02d}"` | A file name stem such as 2024_07. :02d pads the round to two digits. |
+| 118 | `if already_done(tag):` | Already have all four files? |
+| 119 | `return` | Then skip. Nothing is downloaded, so the script can be stopped and restarted safely. |
+| 120 | `session = fastf1.get_session(season, fastf1_round(schedule, race_date), "R")` | Asks FastF1 for the race session. 'R' means Race (other codes include Q for qualifying and S for sprint). The round number is found by date using the function above. |
+| 121 | `session.load(laps=True, telemetry=False, weather=True, messages=True)` | Downloads the data. telemetry=False skips the huge car telemetry (we will sample that separately later). Laps, weather and messages are small. |
+| 122 | `keys = {"race_id": season * 100 + rnd, "season": season, "round": rnd}` | Key columns added to every table. race_id is built the same way as in dbt (season times 100 plus round), so joining to dim_race needs no translation. |
+| 123 | `parts = {` | A dictionary describing the four tables to save. Each entry holds the raw table from FastF1 and the two column mappings to use for it. |
+| 124 | `"laps": (session.laps, LAP_COLUMNS, LAP_TIME_COLUMNS),` | Lap data. |
+| 125 | `"weather": (session.weather_data, WEATHER_COLUMNS, WEATHER_TIME_COLUMNS),` | Weather readings. |
+| 126 | `"race_control": (session.race_control_messages, MESSAGE_COLUMNS, {}),` | Race control messages. The empty {} means there are no duration columns to convert, because message_time is a real timestamp. |
+| 127 | `"track_status": (session.track_status, STATUS_COLUMNS, STATUS_TIME_COLUMNS),` | Track status log. |
+| 128 | `}` | Ends the dictionary. |
+| 129 | `for table, (frame, columns, time_columns) in parts.items():` | Loops over the four entries. The brackets unpack each group of three values into three names. |
+| 130 | `save(tidy(frame, columns, time_columns, keys), table, tag)` | Clean the table with tidy(), then save it. |
+| 131 | `print(f"  saved {tag}: {len(session.laps)} laps")` | Reports progress. |
+| 134 | `def main() -> None:` | The main routine. |
+| 135 | `parser = argparse.ArgumentParser(description="Download FastF1 lap, weather and race control data.")` | Creates a command-line reader. It lets you run the script as python ingestion/fastf1_extract.py --season 2024 --round 1, which is how we test with a single race first. |
+| 136 | `parser.add_argument("--season", type=int, help="only this season")` | Defines the --season option. |
+| 137 | `parser.add_argument("--round", type=int, help="only this round (use with --season)")` | Defines the --round option. |
+| 138 | `args = parser.parse_args()` | Reads what was typed. args.season and args.round hold the values, or None when the option was not given. |
+| 140 | `logging.getLogger("fastf1").setLevel(logging.WARNING)` | Hides FastF1's routine information messages. Only warnings and errors will show. |
+| 141 | `CACHE.mkdir(parents=True, exist_ok=True)` | Creates the cache folder if needed. |
+| 142 | `OUT.mkdir(parents=True, exist_ok=True)` | Creates the output folder if needed. |
+| 143 | `fastf1.Cache.enable_cache(str(CACHE))` | Tells FastF1 to use our cache folder. str() is needed because the library expects text, not a Path. |
+| 145 | `seasons = [args.season] if args.season else SEASONS` | A one-line if/else: just the requested season if --season was given, otherwise every season. |
+| 146 | `failures = []` | An empty list to remember any races that fail. |
+| 147 | `for season in seasons:` | Work through the seasons. |
+| 148 | `print(season)` | Show which season we are on. |
+| 149 | `schedule = fastf1.get_event_schedule(season, include_testing=False)` | Downloads that season's race calendar once (include_testing=False leaves out pre-season testing). |
+| 150 | `for rnd, race_date in races_for(season):` | Loops over our races, unpacking each (round, date) pair. |
+| 151 | `if args.round and rnd != args.round:` | If --round was given and this is not that round... |
+| 152 | `continue` | ...skip to the next race. |
+| 153 | `try:` | Start of a try block. |
+| 154 | `process_race(season, rnd, race_date, schedule)` | Download and save this race. |
+| 155 | `except Exception as err:` | If anything goes wrong, catch the error and call it err. Catching every kind of error is deliberate here so that one bad race does not stop the whole run. The error is recorded, not hidden. |
+| 156 | `print(f"  FAILED {season} round {rnd}: {err}")` | Tell the user which race failed and why. |
+| 157 | `failures.append(f"{season}_{rnd:02d}: {err}")` | Remember it for the report at the end. |
+| 158 | `time.sleep(PAUSE)` | A short pause between races. |
+| 160 | `if failures:` | Did any race fail? |
+| 161 | `(OUT / "failures.txt").write_text("\n".join(failures) + "\n")` | Save the list to failures.txt. The string "\n".join(...) glues the items together with line breaks between them. |
+| 162 | `print(f"{len(failures)} races failed. See {OUT / 'failures.txt'}. Run again to retry them.")` | Tell the user how many failed and that re-running retries only those. |
+| 165 | `if __name__ == "__main__":` | Run main() only when this file is executed directly. |
+| 166 | `main()` | Run the whole download. |
+
+## 6. The FastF1 loader: ingestion/load_fastf1_to_duckdb.py
+
+**File:** `ingestion/load_fastf1_to_duckdb.py`
+
+LOAD step for the four FastF1 tables. Almost identical to the JSON loader, but it reads Parquet.
+
+```python
+  1  import duckdb
+  2  
+  3  RAW = "data/raw/fastf1"
+  4  TABLES = {
+  5      "fastf1_laps": "laps",
+  6      "fastf1_weather": "weather",
+  7      "fastf1_race_control": "race_control",
+  8      "fastf1_track_status": "track_status",
+  9  }
+ 10  
+ 11  con = duckdb.connect("f1.duckdb")
+ 12  con.execute("CREATE SCHEMA IF NOT EXISTS raw")
+ 13  
+ 14  for table, folder in TABLES.items():
+ 15      con.execute(f"""
+ 16          CREATE OR REPLACE TABLE raw.{table} AS
+ 17          SELECT * FROM read_parquet('{RAW}/{folder}/*.parquet', union_by_name = true)
+ 18      """)
+ 19      n = con.execute(f"SELECT COUNT(*) FROM raw.{table}").fetchone()[0]
+ 20      print(f"raw.{table}: {n} rows")
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `import duckdb` | Loads the DuckDB library. |
+| 3 | `RAW = "data/raw/fastf1"` | The folder holding the Parquet files. |
+| 4 | `TABLES = {` | A dictionary of table name and folder, like the JSON loader. |
+| 5 | `"fastf1_laps": "laps",` | raw.fastf1_laps is filled from the laps folder. |
+| 6 | `"fastf1_weather": "weather",` | Weather readings. |
+| 7 | `"fastf1_race_control": "race_control",` | Race control messages. |
+| 8 | `"fastf1_track_status": "track_status",` | Track status log. |
+| 9 | `}` | Ends the dictionary. |
+| 11 | `con = duckdb.connect("f1.duckdb")` | Opens the database file. |
+| 12 | `con.execute("CREATE SCHEMA IF NOT EXISTS raw")` | Makes sure the raw schema exists. |
+| 14 | `for table, folder in TABLES.items():` | Loops through the dictionary, one table at a time. |
+| 15 | `con.execute(f"""` | Starts a SQL command with the f prefix, so {table} and {folder} are filled in. |
+| 16 | `CREATE OR REPLACE TABLE raw.{table} AS` | Builds each table, replacing any old copy. |
+| 17 | `SELECT * FROM read_parquet('{RAW}/{folder}/*.parquet', union_by_name = true)` | Reads every Parquet file in the folder. read_parquet is DuckDB's reader for Parquet, and union_by_name lines columns up by name. Parquet files carry their column types, so no guessing is needed. |
+| 18 | `""")` | Ends the SQL command. |
+| 19 | `n = con.execute(f"SELECT COUNT(*) FROM raw.{table}").fetchone()[0]` | Counts the rows just loaded. |
+| 20 | `print(f"raw.{table}: {n} rows")` | Prints the check, such as raw.fastf1_laps: 10000 rows. |
+
+## 7. dbt project settings: dbt/dbt_project.yml
 
 **File:** `dbt/dbt_project.yml`
 
@@ -486,7 +859,7 @@ TRANSFORM step. This is the main settings file for the dbt project. YAML uses in
 | 15 | `+materialized: table` | Build these as real TABLES that store their data. Marts are queried by dashboards and the LLM, so they should be fast. Staging stays as cheap views. |
 | 16 | `+schema: marts` | Put the tables in a schema called marts. |
 
-## 6. dbt connection profile: dbt/profiles.yml
+## 8. dbt connection profile: dbt/profiles.yml
 
 **File:** `dbt/profiles.yml`
 
@@ -514,7 +887,7 @@ Tells dbt how to connect to the database. We keep it in the project folder (and 
 | 7 | `schema: main` | The default schema for models that do not set their own. main is DuckDB's default. |
 | 8 | `threads: 4` | How many models dbt may build in parallel. |
 
-## 7. Schema naming macro: dbt/macros/generate_schema_name.sql
+## 9. Schema naming macro: dbt/macros/generate_schema_name.sql
 
 **File:** `dbt/macros/generate_schema_name.sql`
 
@@ -540,7 +913,7 @@ A macro is a reusable Jinja function. This one overrides a built-in dbt macro th
 | 6 | `{%- endif -%}` | Ends the if block. |
 | 7 | `{%- endmacro %}` | Ends the macro. |
 
-## 8. Declaring the raw data: sources.yml
+## 10. Declaring the raw data: sources.yml
 
 **File:** `dbt/models/staging/sources.yml`
 
@@ -559,6 +932,10 @@ Tells dbt about tables that exist already (loaded by our Python script) and that
  10        - name: pit_stops
  11        - name: driver_standings
  12        - name: constructor_standings
+ 13        - name: fastf1_laps
+ 14        - name: fastf1_weather
+ 15        - name: fastf1_race_control
+ 16        - name: fastf1_track_status
 ```
 
 | Line | Code | What it does |
@@ -574,8 +951,12 @@ Tells dbt about tables that exist already (loaded by our Python script) and that
 | 10 | `- name: pit_stops` | Pit stops. |
 | 11 | `- name: driver_standings` | Drivers' championship after each round. |
 | 12 | `- name: constructor_standings` | Teams' championship after each round. |
+| 13 | `- name: fastf1_laps` | FastF1 lap-by-lap timing, tyres and speeds, loaded from Parquet. |
+| 14 | `- name: fastf1_weather` | FastF1 weather readings. |
+| 15 | `- name: fastf1_race_control` | FastF1 race control messages (flags, safety cars, investigations). |
+| 16 | `- name: fastf1_track_status` | FastF1 track status log. |
 
-## 9. Staging model: stg_races.sql
+## 11. Staging model: stg_races.sql
 
 **File:** `dbt/models/staging/stg_races.sql`
 
@@ -609,7 +990,7 @@ Staging models do light cleaning only: rename columns, fix data types, flatten n
 | 10 | `cast(date as date)                                       as race_date` | Converts the text '2018-03-25' into a true DATE. No trailing comma because it is the last column. |
 | 11 | `from {{ source('raw', 'race_results') }}` | Reads from the source we declared. dbt replaces this Jinja with raw.race_results and records the dependency for lineage. |
 
-## 10. Staging model: stg_results.sql
+## 12. Staging model: stg_results.sql
 
 **File:** `dbt/models/staging/stg_results.sql`
 
@@ -662,7 +1043,7 @@ The key step of the project: raw has one row per race, with all the drivers insi
 | 20 | `try_cast(r.FastestLap.rank as integer)       as fastest_lap_rank` | Where the driver's fastest lap ranked in the race (1 = fastest lap overall). |
 | 21 | `from exploded` | Take the rows from the CTE defined above. |
 
-## 11. Staging model: stg_drivers.sql
+## 13. Staging model: stg_drivers.sql
 
 **File:** `dbt/models/staging/stg_drivers.sql`
 
@@ -703,7 +1084,7 @@ One row per driver. The same driver appears in many races, so we unpack the resu
 | 14 | `from exploded` | From the CTE. |
 | 15 | `group by r.Driver.driverId` | Collapses roughly 170 rows per regular driver into 1. This is why driver_id can pass a unique test. |
 
-## 12. Staging model: stg_constructors.sql
+## 14. Staging model: stg_constructors.sql
 
 **File:** `dbt/models/staging/stg_constructors.sql`
 
@@ -736,7 +1117,7 @@ One row per constructor (team). Same pattern as stg_drivers.
 | 10 | `from exploded` | From the CTE. |
 | 11 | `group by r.Constructor.constructorId` | One row per team. |
 
-## 13. Data tests: schema.yml
+## 15. Data tests: schema.yml
 
 **File:** `dbt/models/staging/schema.yml`
 
@@ -834,7 +1215,7 @@ Documents the models and attaches automated data-quality tests to their columns.
 | 44 | `to: ref('stg_constructors')` | Parent model. |
 | 45 | `field: constructor_id` | Parent column. |
 
-## 14. Dimension: dim_driver.sql
+## 16. Dimension: dim_driver.sql
 
 **File:** `dbt/models/marts/dim_driver.sql`
 
@@ -864,7 +1245,7 @@ MARTS layer. A dimension describes a 'thing' (here a driver) with one row per th
 | 8 | `date_of_birth` | Date of birth (lets us calculate age at any race later). |
 | 9 | `from {{ ref('stg_drivers') }}` | ref() points at another dbt model, so dbt builds stg_drivers first. Listing columns explicitly (instead of select *) means the mart only exposes columns we chose on purpose. |
 
-## 15. Dimension: dim_constructor.sql
+## 17. Dimension: dim_constructor.sql
 
 **File:** `dbt/models/marts/dim_constructor.sql`
 
@@ -886,7 +1267,7 @@ One row per team (constructor). Same pattern as dim_driver.
 | 4 | `nationality` | Team nationality. |
 | 5 | `from {{ ref('stg_constructors') }}` | Built on the staging model. |
 
-## 16. Dimension: dim_race.sql
+## 18. Dimension: dim_race.sql
 
 **File:** `dbt/models/marts/dim_race.sql`
 
@@ -912,7 +1293,7 @@ One row per race. It describes the event (when and which Grand Prix); the circui
 | 6 | `race_date` | Date of the race. |
 | 7 | `from {{ ref('stg_races') }}` | Built on the staging model. |
 
-## 17. Dimension: dim_circuit.sql
+## 19. Dimension: dim_circuit.sql
 
 **File:** `dbt/models/marts/dim_circuit.sql`
 
@@ -938,7 +1319,7 @@ One row per circuit. stg_races has one row per RACE, so the same circuit appears
 | 6 | `from {{ ref('stg_races') }}` | Built on stg_races, which holds the circuit columns. |
 | 7 | `group by circuit_id` | Collapses many races per circuit into one row per circuit. |
 
-## 18. Fact: fct_race_results.sql
+## 20. Fact: fct_race_results.sql
 
 **File:** `dbt/models/marts/fct_race_results.sql`
 
@@ -1016,7 +1397,7 @@ The central table of the star schema. Grain: one row per driver per race. It car
 | 33 | `from results as res` | Main table, given the short alias res. |
 | 34 | `inner join races on res.race_id = races.race_id` | Adds the circuit_id by matching rows on race_id. An inner join keeps only rows that match on both sides. |
 
-## 19. Mart tests and descriptions: marts/schema.yml
+## 21. Mart tests and descriptions: marts/schema.yml
 
 **File:** `dbt/models/marts/schema.yml`
 
@@ -1316,6 +1697,267 @@ Same file type as the staging schema.yml, with two upgrades. Tests now prove the
 291          description: Points the team added since the previous round.
 292        - name: is_championship_leader
 293          description: True when the team leads the constructors championship after this round.
+294  
+295    - name: fct_laps
+296      description: One row per driver per lap of a race (2018 onwards, where FastF1 has data). Lap and sector times, tyre compound and age, position and track conditions.
+297      columns:
+298        - name: lap_id
+299          description: Unique key made of race_id, car number and lap number.
+300          tests: [unique, not_null]
+301        - name: race_id
+302          description: Which race. Joins to dim_race.
+303          tests:
+304            - not_null
+305            - relationships:
+306                arguments:
+307                  to: ref('dim_race')
+308                  field: race_id
+309        - name: driver_id
+310          description: Which driver. Joins to dim_driver.
+311          tests:
+312            - not_null
+313            - relationships:
+314                arguments:
+315                  to: ref('dim_driver')
+316                  field: driver_id
+317        - name: constructor_id
+318          description: Which team the driver raced for. Joins to dim_constructor.
+319          tests:
+320            - not_null
+321            - relationships:
+322                arguments:
+323                  to: ref('dim_constructor')
+324                  field: constructor_id
+325        - name: circuit_id
+326          description: Which circuit. Joins to dim_circuit.
+327          tests:
+328            - not_null
+329            - relationships:
+330                arguments:
+331                  to: ref('dim_circuit')
+332                  field: circuit_id
+333        - name: lap_number
+334          description: Lap number within the race.
+335        - name: stint_number
+336          description: Which tyre stint the lap belongs to, where 1 is the first set of tyres.
+337        - name: compound
+338          description: Tyre compound used on the lap, such as SOFT, MEDIUM, HARD, INTERMEDIATE or WET.
+339        - name: tyre_age_laps
+340          description: Age of the tyre set in laps, including this lap. Used tyres start above 1.
+341        - name: is_fresh_tyre
+342          description: True when the tyre set was new when fitted.
+343        - name: running_position
+344          description: Race position at the end of the lap.
+345        - name: track_status
+346          description: Code for track conditions during the lap. 1 means clear all lap. Other digits mean yellow flag, safety car and so on.
+347        - name: lap_time_seconds
+348          description: Lap time in seconds.
+349        - name: sector1_seconds
+350          description: Sector 1 time in seconds.
+351        - name: sector2_seconds
+352          description: Sector 2 time in seconds.
+353        - name: sector3_seconds
+354          description: Sector 3 time in seconds.
+355        - name: speed_i1_kmh
+356          description: Speed at the first intermediate timing point in km/h.
+357        - name: speed_i2_kmh
+358          description: Speed at the second intermediate timing point in km/h.
+359        - name: speed_finish_kmh
+360          description: Speed at the finish line in km/h.
+361        - name: speed_trap_kmh
+362          description: Speed-trap speed in km/h.
+363        - name: is_pit_in_lap
+364          description: True when the lap ended in the pit lane.
+365        - name: is_pit_out_lap
+366          description: True when the car left the pit lane during this lap.
+367        - name: is_clean_lap
+368          description: True when the lap is reliable for pace analysis. Accurate, not deleted, entirely under green flag, not an in-lap or out-lap, and with a lap time.
+369  
+370    - name: fct_stints
+371      description: One row per driver per tyre stint. Compound, length, tyre age and average clean lap pace. The basis for tyre strategy and degradation analysis.
+372      columns:
+373        - name: stint_id
+374          description: Unique key made of race_id, driver_id and stint number.
+375          tests: [unique, not_null]
+376        - name: race_id
+377          description: Which race. Joins to dim_race.
+378          tests:
+379            - not_null
+380            - relationships:
+381                arguments:
+382                  to: ref('dim_race')
+383                  field: race_id
+384        - name: driver_id
+385          description: Which driver. Joins to dim_driver.
+386          tests:
+387            - not_null
+388            - relationships:
+389                arguments:
+390                  to: ref('dim_driver')
+391                  field: driver_id
+392        - name: constructor_id
+393          description: Which team the driver raced for. Joins to dim_constructor.
+394          tests:
+395            - not_null
+396            - relationships:
+397                arguments:
+398                  to: ref('dim_constructor')
+399                  field: constructor_id
+400        - name: circuit_id
+401          description: Which circuit. Joins to dim_circuit.
+402          tests:
+403            - not_null
+404            - relationships:
+405                arguments:
+406                  to: ref('dim_circuit')
+407                  field: circuit_id
+408        - name: stint_number
+409          description: Stint number within the race, where 1 is the first set of tyres.
+410        - name: compound
+411          description: Tyre compound used in the stint.
+412        - name: first_lap
+413          description: First lap of the stint.
+414        - name: last_lap
+415          description: Last lap of the stint.
+416        - name: laps_in_stint
+417          description: Number of laps in the stint.
+418        - name: tyre_age_at_start
+419          description: Age of the tyre set in laps on the first lap of the stint. Above 1 means used tyres.
+420        - name: tyre_age_at_end
+421          description: Age of the tyre set in laps on the last lap of the stint.
+422        - name: started_on_new_tyres
+423          description: True when the tyre set was new at the start of the stint.
+424        - name: clean_laps
+425          description: Number of clean laps in the stint, which are laps reliable for pace analysis.
+426        - name: avg_clean_lap_seconds
+427          description: Average lap time in seconds across clean laps in the stint.
+428        - name: fastest_clean_lap_seconds
+429          description: Fastest clean lap time in seconds in the stint.
+430  
+431    - name: fct_weather
+432      description: One row per weather reading during a race, roughly one per minute.
+433      columns:
+434        - name: weather_id
+435          description: Unique key made of race_id and the second of the session.
+436          tests: [unique, not_null]
+437        - name: race_id
+438          description: Which race. Joins to dim_race.
+439          tests:
+440            - not_null
+441            - relationships:
+442                arguments:
+443                  to: ref('dim_race')
+444                  field: race_id
+445        - name: circuit_id
+446          description: Which circuit. Joins to dim_circuit.
+447          tests:
+448            - not_null
+449            - relationships:
+450                arguments:
+451                  to: ref('dim_circuit')
+452                  field: circuit_id
+453        - name: session_seconds
+454          description: Seconds since the start of the session.
+455        - name: air_temp_c
+456          description: Air temperature in degrees Celsius.
+457        - name: track_temp_c
+458          description: Track surface temperature in degrees Celsius.
+459        - name: humidity_pct
+460          description: Relative humidity in percent.
+461        - name: pressure_mbar
+462          description: Air pressure in millibars.
+463        - name: is_raining
+464          description: True when rain was recorded.
+465        - name: wind_speed_ms
+466          description: Wind speed in metres per second.
+467        - name: wind_direction_deg
+468          description: Wind direction in degrees.
+469  
+470    - name: fct_race_control_events
+471      description: One row per race control message during a race. Flags, safety cars, investigations and penalties as announced by race control.
+472      columns:
+473        - name: message_id
+474          description: Unique key made of race_id and a running number in time order.
+475          tests: [unique, not_null]
+476        - name: race_id
+477          description: Which race. Joins to dim_race.
+478          tests:
+479            - not_null
+480            - relationships:
+481                arguments:
+482                  to: ref('dim_race')
+483                  field: race_id
+484        - name: circuit_id
+485          description: Which circuit. Joins to dim_circuit.
+486          tests:
+487            - not_null
+488            - relationships:
+489                arguments:
+490                  to: ref('dim_circuit')
+491                  field: circuit_id
+492        - name: message_time
+493          description: Clock time of the message.
+494        - name: lap_number
+495          description: Lap number when the message was issued.
+496        - name: category
+497          description: Kind of message, such as Flag, SafetyCar, Drs or Other.
+498        - name: flag
+499          description: Flag colour for flag messages, such as GREEN, YELLOW, DOUBLE YELLOW, RED or CHEQUERED.
+500        - name: scope
+501          description: Whether the message applies to the track, a sector or a driver.
+502        - name: sector
+503          description: Track sector the message refers to, if any.
+504        - name: driver_number
+505          description: Car number the message refers to, if any.
+506        - name: message
+507          description: The full message text, which often gives the reason for an incident or investigation.
+508        - name: is_flag_message
+509          description: True when the message is about a flag.
+510        - name: is_safety_car_message
+511          description: True when the message is about the safety car, including the virtual safety car.
+512        - name: is_red_flag
+513          description: True for red flag messages.
+514        - name: is_yellow_flag
+515          description: True for single or double yellow flag messages.
+516  
+517    - name: fct_track_status
+518      description: One row per track status period during a race (clear, yellow flag, safety car, virtual safety car, red flag), with how long each lasted.
+519      columns:
+520        - name: status_id
+521          description: Unique key made of race_id and a running number in time order.
+522          tests: [unique, not_null]
+523        - name: race_id
+524          description: Which race. Joins to dim_race.
+525          tests:
+526            - not_null
+527            - relationships:
+528                arguments:
+529                  to: ref('dim_race')
+530                  field: race_id
+531        - name: circuit_id
+532          description: Which circuit. Joins to dim_circuit.
+533          tests:
+534            - not_null
+535            - relationships:
+536                arguments:
+537                  to: ref('dim_circuit')
+538                  field: circuit_id
+539        - name: session_seconds
+540          description: Seconds since the start of the session when this status began.
+541        - name: status_code
+542          description: Status code. 1 clear, 2 yellow flag, 4 safety car, 5 red flag, 6 virtual safety car deployed, 7 virtual safety car ending.
+543        - name: status_message
+544          description: The status in words.
+545        - name: duration_seconds
+546          description: How long the status lasted before the next change. Empty for the last status of a race.
+547        - name: is_safety_car
+548          description: True while the safety car is deployed.
+549        - name: is_virtual_safety_car
+550          description: True while a virtual safety car is deployed or ending.
+551        - name: is_red_flag
+552          description: True during a red flag.
+553        - name: is_yellow_flag
+554          description: True during a yellow flag.
 ```
 
 | Line | Code | What it does |
@@ -1604,8 +2246,264 @@ Same file type as the staging schema.yml, with two upgrades. Tests now prove the
 | 291 | `description: Points the team added since the previous round.` | Plain-English meaning of the column. |
 | 292 | `- name: is_championship_leader` | The column is_championship_leader. |
 | 293 | `description: True when the team leads the constructors championship after this round.` | Plain-English meaning of the column. |
+| 295 | `- name: fct_laps` | A model to document and test. |
+| 296 | `description: One row per driver per lap of a race (2018 onwards, where FastF1 has data). Lap and sector times, tyre compound and age, position and track conditions.` | Plain-English summary of the whole table. |
+| 297 | `columns:` | Its columns. |
+| 298 | `- name: lap_id` | The column lap_id. |
+| 299 | `description: Unique key made of race_id, car number and lap number.` | Plain-English meaning of the column. |
+| 300 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 301 | `- name: race_id` | The column race_id. |
+| 302 | `description: Which race. Joins to dim_race.` | Plain-English meaning of the column. |
+| 303 | `tests:` | A list of tests. |
+| 304 | `- not_null` | Every row must have a value. |
+| 305 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 306 | `arguments:` | The test's settings. |
+| 307 | `to: ref('dim_race')` | The dimension table to check against. |
+| 308 | `field: race_id` | The matching column in the dimension. |
+| 309 | `- name: driver_id` | The column driver_id. |
+| 310 | `description: Which driver. Joins to dim_driver.` | Plain-English meaning of the column. |
+| 311 | `tests:` | A list of tests. |
+| 312 | `- not_null` | Every row must have a value. |
+| 313 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 314 | `arguments:` | The test's settings. |
+| 315 | `to: ref('dim_driver')` | The dimension table to check against. |
+| 316 | `field: driver_id` | The matching column in the dimension. |
+| 317 | `- name: constructor_id` | The column constructor_id. |
+| 318 | `description: Which team the driver raced for. Joins to dim_constructor.` | Plain-English meaning of the column. |
+| 319 | `tests:` | A list of tests. |
+| 320 | `- not_null` | Every row must have a value. |
+| 321 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 322 | `arguments:` | The test's settings. |
+| 323 | `to: ref('dim_constructor')` | The dimension table to check against. |
+| 324 | `field: constructor_id` | The matching column in the dimension. |
+| 325 | `- name: circuit_id` | The column circuit_id. |
+| 326 | `description: Which circuit. Joins to dim_circuit.` | Plain-English meaning of the column. |
+| 327 | `tests:` | A list of tests. |
+| 328 | `- not_null` | Every row must have a value. |
+| 329 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 330 | `arguments:` | The test's settings. |
+| 331 | `to: ref('dim_circuit')` | The dimension table to check against. |
+| 332 | `field: circuit_id` | The matching column in the dimension. |
+| 333 | `- name: lap_number` | The column lap_number. |
+| 334 | `description: Lap number within the race.` | Plain-English meaning of the column. |
+| 335 | `- name: stint_number` | The column stint_number. |
+| 336 | `description: Which tyre stint the lap belongs to, where 1 is the first set of tyres.` | Plain-English meaning of the column. |
+| 337 | `- name: compound` | The column compound. |
+| 338 | `description: Tyre compound used on the lap, such as SOFT, MEDIUM, HARD, INTERMEDIATE or WET.` | Plain-English meaning of the column. |
+| 339 | `- name: tyre_age_laps` | The column tyre_age_laps. |
+| 340 | `description: Age of the tyre set in laps, including this lap. Used tyres start above 1.` | Plain-English meaning of the column. |
+| 341 | `- name: is_fresh_tyre` | The column is_fresh_tyre. |
+| 342 | `description: True when the tyre set was new when fitted.` | Plain-English meaning of the column. |
+| 343 | `- name: running_position` | The column running_position. |
+| 344 | `description: Race position at the end of the lap.` | Plain-English meaning of the column. |
+| 345 | `- name: track_status` | The column track_status. |
+| 346 | `description: Code for track conditions during the lap. 1 means clear all lap. Other digits mean yellow flag, safety car and so on.` | Plain-English meaning of the column. |
+| 347 | `- name: lap_time_seconds` | The column lap_time_seconds. |
+| 348 | `description: Lap time in seconds.` | Plain-English meaning of the column. |
+| 349 | `- name: sector1_seconds` | The column sector1_seconds. |
+| 350 | `description: Sector 1 time in seconds.` | Plain-English meaning of the column. |
+| 351 | `- name: sector2_seconds` | The column sector2_seconds. |
+| 352 | `description: Sector 2 time in seconds.` | Plain-English meaning of the column. |
+| 353 | `- name: sector3_seconds` | The column sector3_seconds. |
+| 354 | `description: Sector 3 time in seconds.` | Plain-English meaning of the column. |
+| 355 | `- name: speed_i1_kmh` | The column speed_i1_kmh. |
+| 356 | `description: Speed at the first intermediate timing point in km/h.` | Plain-English meaning of the column. |
+| 357 | `- name: speed_i2_kmh` | The column speed_i2_kmh. |
+| 358 | `description: Speed at the second intermediate timing point in km/h.` | Plain-English meaning of the column. |
+| 359 | `- name: speed_finish_kmh` | The column speed_finish_kmh. |
+| 360 | `description: Speed at the finish line in km/h.` | Plain-English meaning of the column. |
+| 361 | `- name: speed_trap_kmh` | The column speed_trap_kmh. |
+| 362 | `description: Speed-trap speed in km/h.` | Plain-English meaning of the column. |
+| 363 | `- name: is_pit_in_lap` | The column is_pit_in_lap. |
+| 364 | `description: True when the lap ended in the pit lane.` | Plain-English meaning of the column. |
+| 365 | `- name: is_pit_out_lap` | The column is_pit_out_lap. |
+| 366 | `description: True when the car left the pit lane during this lap.` | Plain-English meaning of the column. |
+| 367 | `- name: is_clean_lap` | The column is_clean_lap. |
+| 368 | `description: True when the lap is reliable for pace analysis. Accurate, not deleted, entirely under green flag, not an in-lap or out-lap, and with a lap time.` | Plain-English meaning of the column. |
+| 370 | `- name: fct_stints` | A model to document and test. |
+| 371 | `description: One row per driver per tyre stint. Compound, length, tyre age and average clean lap pace. The basis for tyre strategy and degradation analysis.` | Plain-English summary of the whole table. |
+| 372 | `columns:` | Its columns. |
+| 373 | `- name: stint_id` | The column stint_id. |
+| 374 | `description: Unique key made of race_id, driver_id and stint number.` | Plain-English meaning of the column. |
+| 375 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 376 | `- name: race_id` | The column race_id. |
+| 377 | `description: Which race. Joins to dim_race.` | Plain-English meaning of the column. |
+| 378 | `tests:` | A list of tests. |
+| 379 | `- not_null` | Every row must have a value. |
+| 380 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 381 | `arguments:` | The test's settings. |
+| 382 | `to: ref('dim_race')` | The dimension table to check against. |
+| 383 | `field: race_id` | The matching column in the dimension. |
+| 384 | `- name: driver_id` | The column driver_id. |
+| 385 | `description: Which driver. Joins to dim_driver.` | Plain-English meaning of the column. |
+| 386 | `tests:` | A list of tests. |
+| 387 | `- not_null` | Every row must have a value. |
+| 388 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 389 | `arguments:` | The test's settings. |
+| 390 | `to: ref('dim_driver')` | The dimension table to check against. |
+| 391 | `field: driver_id` | The matching column in the dimension. |
+| 392 | `- name: constructor_id` | The column constructor_id. |
+| 393 | `description: Which team the driver raced for. Joins to dim_constructor.` | Plain-English meaning of the column. |
+| 394 | `tests:` | A list of tests. |
+| 395 | `- not_null` | Every row must have a value. |
+| 396 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 397 | `arguments:` | The test's settings. |
+| 398 | `to: ref('dim_constructor')` | The dimension table to check against. |
+| 399 | `field: constructor_id` | The matching column in the dimension. |
+| 400 | `- name: circuit_id` | The column circuit_id. |
+| 401 | `description: Which circuit. Joins to dim_circuit.` | Plain-English meaning of the column. |
+| 402 | `tests:` | A list of tests. |
+| 403 | `- not_null` | Every row must have a value. |
+| 404 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 405 | `arguments:` | The test's settings. |
+| 406 | `to: ref('dim_circuit')` | The dimension table to check against. |
+| 407 | `field: circuit_id` | The matching column in the dimension. |
+| 408 | `- name: stint_number` | The column stint_number. |
+| 409 | `description: Stint number within the race, where 1 is the first set of tyres.` | Plain-English meaning of the column. |
+| 410 | `- name: compound` | The column compound. |
+| 411 | `description: Tyre compound used in the stint.` | Plain-English meaning of the column. |
+| 412 | `- name: first_lap` | The column first_lap. |
+| 413 | `description: First lap of the stint.` | Plain-English meaning of the column. |
+| 414 | `- name: last_lap` | The column last_lap. |
+| 415 | `description: Last lap of the stint.` | Plain-English meaning of the column. |
+| 416 | `- name: laps_in_stint` | The column laps_in_stint. |
+| 417 | `description: Number of laps in the stint.` | Plain-English meaning of the column. |
+| 418 | `- name: tyre_age_at_start` | The column tyre_age_at_start. |
+| 419 | `description: Age of the tyre set in laps on the first lap of the stint. Above 1 means used tyres.` | Plain-English meaning of the column. |
+| 420 | `- name: tyre_age_at_end` | The column tyre_age_at_end. |
+| 421 | `description: Age of the tyre set in laps on the last lap of the stint.` | Plain-English meaning of the column. |
+| 422 | `- name: started_on_new_tyres` | The column started_on_new_tyres. |
+| 423 | `description: True when the tyre set was new at the start of the stint.` | Plain-English meaning of the column. |
+| 424 | `- name: clean_laps` | The column clean_laps. |
+| 425 | `description: Number of clean laps in the stint, which are laps reliable for pace analysis.` | Plain-English meaning of the column. |
+| 426 | `- name: avg_clean_lap_seconds` | The column avg_clean_lap_seconds. |
+| 427 | `description: Average lap time in seconds across clean laps in the stint.` | Plain-English meaning of the column. |
+| 428 | `- name: fastest_clean_lap_seconds` | The column fastest_clean_lap_seconds. |
+| 429 | `description: Fastest clean lap time in seconds in the stint.` | Plain-English meaning of the column. |
+| 431 | `- name: fct_weather` | A model to document and test. |
+| 432 | `description: One row per weather reading during a race, roughly one per minute.` | Plain-English summary of the whole table. |
+| 433 | `columns:` | Its columns. |
+| 434 | `- name: weather_id` | The column weather_id. |
+| 435 | `description: Unique key made of race_id and the second of the session.` | Plain-English meaning of the column. |
+| 436 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 437 | `- name: race_id` | The column race_id. |
+| 438 | `description: Which race. Joins to dim_race.` | Plain-English meaning of the column. |
+| 439 | `tests:` | A list of tests. |
+| 440 | `- not_null` | Every row must have a value. |
+| 441 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 442 | `arguments:` | The test's settings. |
+| 443 | `to: ref('dim_race')` | The dimension table to check against. |
+| 444 | `field: race_id` | The matching column in the dimension. |
+| 445 | `- name: circuit_id` | The column circuit_id. |
+| 446 | `description: Which circuit. Joins to dim_circuit.` | Plain-English meaning of the column. |
+| 447 | `tests:` | A list of tests. |
+| 448 | `- not_null` | Every row must have a value. |
+| 449 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 450 | `arguments:` | The test's settings. |
+| 451 | `to: ref('dim_circuit')` | The dimension table to check against. |
+| 452 | `field: circuit_id` | The matching column in the dimension. |
+| 453 | `- name: session_seconds` | The column session_seconds. |
+| 454 | `description: Seconds since the start of the session.` | Plain-English meaning of the column. |
+| 455 | `- name: air_temp_c` | The column air_temp_c. |
+| 456 | `description: Air temperature in degrees Celsius.` | Plain-English meaning of the column. |
+| 457 | `- name: track_temp_c` | The column track_temp_c. |
+| 458 | `description: Track surface temperature in degrees Celsius.` | Plain-English meaning of the column. |
+| 459 | `- name: humidity_pct` | The column humidity_pct. |
+| 460 | `description: Relative humidity in percent.` | Plain-English meaning of the column. |
+| 461 | `- name: pressure_mbar` | The column pressure_mbar. |
+| 462 | `description: Air pressure in millibars.` | Plain-English meaning of the column. |
+| 463 | `- name: is_raining` | The column is_raining. |
+| 464 | `description: True when rain was recorded.` | Plain-English meaning of the column. |
+| 465 | `- name: wind_speed_ms` | The column wind_speed_ms. |
+| 466 | `description: Wind speed in metres per second.` | Plain-English meaning of the column. |
+| 467 | `- name: wind_direction_deg` | The column wind_direction_deg. |
+| 468 | `description: Wind direction in degrees.` | Plain-English meaning of the column. |
+| 470 | `- name: fct_race_control_events` | A model to document and test. |
+| 471 | `description: One row per race control message during a race. Flags, safety cars, investigations and penalties as announced by race control.` | Plain-English summary of the whole table. |
+| 472 | `columns:` | Its columns. |
+| 473 | `- name: message_id` | The column message_id. |
+| 474 | `description: Unique key made of race_id and a running number in time order.` | Plain-English meaning of the column. |
+| 475 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 476 | `- name: race_id` | The column race_id. |
+| 477 | `description: Which race. Joins to dim_race.` | Plain-English meaning of the column. |
+| 478 | `tests:` | A list of tests. |
+| 479 | `- not_null` | Every row must have a value. |
+| 480 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 481 | `arguments:` | The test's settings. |
+| 482 | `to: ref('dim_race')` | The dimension table to check against. |
+| 483 | `field: race_id` | The matching column in the dimension. |
+| 484 | `- name: circuit_id` | The column circuit_id. |
+| 485 | `description: Which circuit. Joins to dim_circuit.` | Plain-English meaning of the column. |
+| 486 | `tests:` | A list of tests. |
+| 487 | `- not_null` | Every row must have a value. |
+| 488 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 489 | `arguments:` | The test's settings. |
+| 490 | `to: ref('dim_circuit')` | The dimension table to check against. |
+| 491 | `field: circuit_id` | The matching column in the dimension. |
+| 492 | `- name: message_time` | The column message_time. |
+| 493 | `description: Clock time of the message.` | Plain-English meaning of the column. |
+| 494 | `- name: lap_number` | The column lap_number. |
+| 495 | `description: Lap number when the message was issued.` | Plain-English meaning of the column. |
+| 496 | `- name: category` | The column category. |
+| 497 | `description: Kind of message, such as Flag, SafetyCar, Drs or Other.` | Plain-English meaning of the column. |
+| 498 | `- name: flag` | The column flag. |
+| 499 | `description: Flag colour for flag messages, such as GREEN, YELLOW, DOUBLE YELLOW, RED or CHEQUERED.` | Plain-English meaning of the column. |
+| 500 | `- name: scope` | The column scope. |
+| 501 | `description: Whether the message applies to the track, a sector or a driver.` | Plain-English meaning of the column. |
+| 502 | `- name: sector` | The column sector. |
+| 503 | `description: Track sector the message refers to, if any.` | Plain-English meaning of the column. |
+| 504 | `- name: driver_number` | The column driver_number. |
+| 505 | `description: Car number the message refers to, if any.` | Plain-English meaning of the column. |
+| 506 | `- name: message` | The column message. |
+| 507 | `description: The full message text, which often gives the reason for an incident or investigation.` | Plain-English meaning of the column. |
+| 508 | `- name: is_flag_message` | The column is_flag_message. |
+| 509 | `description: True when the message is about a flag.` | Plain-English meaning of the column. |
+| 510 | `- name: is_safety_car_message` | The column is_safety_car_message. |
+| 511 | `description: True when the message is about the safety car, including the virtual safety car.` | Plain-English meaning of the column. |
+| 512 | `- name: is_red_flag` | The column is_red_flag. |
+| 513 | `description: True for red flag messages.` | Plain-English meaning of the column. |
+| 514 | `- name: is_yellow_flag` | The column is_yellow_flag. |
+| 515 | `description: True for single or double yellow flag messages.` | Plain-English meaning of the column. |
+| 517 | `- name: fct_track_status` | A model to document and test. |
+| 518 | `description: One row per track status period during a race (clear, yellow flag, safety car, virtual safety car, red flag), with how long each lasted.` | Plain-English summary of the whole table. |
+| 519 | `columns:` | Its columns. |
+| 520 | `- name: status_id` | The column status_id. |
+| 521 | `description: Unique key made of race_id and a running number in time order.` | Plain-English meaning of the column. |
+| 522 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 523 | `- name: race_id` | The column race_id. |
+| 524 | `description: Which race. Joins to dim_race.` | Plain-English meaning of the column. |
+| 525 | `tests:` | A list of tests. |
+| 526 | `- not_null` | Every row must have a value. |
+| 527 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 528 | `arguments:` | The test's settings. |
+| 529 | `to: ref('dim_race')` | The dimension table to check against. |
+| 530 | `field: race_id` | The matching column in the dimension. |
+| 531 | `- name: circuit_id` | The column circuit_id. |
+| 532 | `description: Which circuit. Joins to dim_circuit.` | Plain-English meaning of the column. |
+| 533 | `tests:` | A list of tests. |
+| 534 | `- not_null` | Every row must have a value. |
+| 535 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 536 | `arguments:` | The test's settings. |
+| 537 | `to: ref('dim_circuit')` | The dimension table to check against. |
+| 538 | `field: circuit_id` | The matching column in the dimension. |
+| 539 | `- name: session_seconds` | The column session_seconds. |
+| 540 | `description: Seconds since the start of the session when this status began.` | Plain-English meaning of the column. |
+| 541 | `- name: status_code` | The column status_code. |
+| 542 | `description: Status code. 1 clear, 2 yellow flag, 4 safety car, 5 red flag, 6 virtual safety car deployed, 7 virtual safety car ending.` | Plain-English meaning of the column. |
+| 543 | `- name: status_message` | The column status_message. |
+| 544 | `description: The status in words.` | Plain-English meaning of the column. |
+| 545 | `- name: duration_seconds` | The column duration_seconds. |
+| 546 | `description: How long the status lasted before the next change. Empty for the last status of a race.` | Plain-English meaning of the column. |
+| 547 | `- name: is_safety_car` | The column is_safety_car. |
+| 548 | `description: True while the safety car is deployed.` | Plain-English meaning of the column. |
+| 549 | `- name: is_virtual_safety_car` | The column is_virtual_safety_car. |
+| 550 | `description: True while a virtual safety car is deployed or ending.` | Plain-English meaning of the column. |
+| 551 | `- name: is_red_flag` | The column is_red_flag. |
+| 552 | `description: True during a red flag.` | Plain-English meaning of the column. |
+| 553 | `- name: is_yellow_flag` | The column is_yellow_flag. |
+| 554 | `description: True during a yellow flag.` | Plain-English meaning of the column. |
 
-## 20. Singular test: assert_one_winner_per_race.sql
+## 22. Singular test: assert_one_winner_per_race.sql
 
 **File:** `dbt/tests/assert_one_winner_per_race.sql`
 
@@ -1629,7 +2527,7 @@ A singular test is a SQL file in the tests folder. It passes when the query retu
 | 5 | `group by race_id` | One result row per race. |
 | 6 | `having sum(case when is_win then 1 else 0 end) <> 1` | HAVING filters AFTER grouping (WHERE filters before). Keep only races where the winner count is not 1. If any row comes back, the test fails and shows you which race. |
 
-## 21. Macro: lap_time_to_seconds.sql
+## 23. Macro: lap_time_to_seconds.sql
 
 **File:** `dbt/macros/lap_time_to_seconds.sql`
 
@@ -1659,7 +2557,7 @@ A macro is a reusable piece of SQL, like a function. Lap times arrive as text su
 | 8 | `end` | Ends the CASE expression. |
 | 9 | `{%- endmacro %}` | Ends the macro. Wherever you write {{ lap_time_to_seconds('some_column') }} dbt pastes this whole CASE in with the column filled in. |
 
-## 22. Staging model: stg_qualifying.sql
+## 24. Staging model: stg_qualifying.sql
 
 **File:** `dbt/models/staging/stg_qualifying.sql`
 
@@ -1710,7 +2608,7 @@ One row per driver per qualifying session. Same unnest pattern as stg_results, p
 | 19 | `{{ lap_time_to_seconds('r.Q3') }}            as q3_seconds` | The Q3 time in seconds. |
 | 20 | `from exploded` | Reads from the CTE. |
 
-## 23. Staging model: stg_sprint_results.sql
+## 25. Staging model: stg_sprint_results.sql
 
 **File:** `dbt/models/staging/stg_sprint_results.sql`
 
@@ -1763,7 +2661,7 @@ One row per driver per sprint race (2021 onwards). It mirrors stg_results, which
 | 20 | `try_cast(r.FastestLap.rank as integer)       as fastest_lap_rank` | Fastest-lap rank in the sprint. |
 | 21 | `from exploded` | Reads from the CTE. |
 
-## 24. Staging model: stg_pit_stops.sql
+## 26. Staging model: stg_pit_stops.sql
 
 **File:** `dbt/models/staging/stg_pit_stops.sql`
 
@@ -1808,7 +2706,7 @@ One row per pit stop. Note one difference from the results models: each pit stop
 | 16 | `{{ lap_time_to_seconds('p.duration') }}       as duration_seconds` | The duration in seconds. Most stops are like 23.456, but a very long stop is written like 1:02.345, and our macro handles both. |
 | 17 | `from exploded` | Reads from the CTE. |
 
-## 25. Staging model: stg_driver_standings.sql
+## 27. Staging model: stg_driver_standings.sql
 
 **File:** `dbt/models/staging/stg_driver_standings.sql`
 
@@ -1857,7 +2755,7 @@ One row per driver per round: the drivers' championship table after every race.
 | 18 | `try_cast(s.wins as integer)                  as wins` | Wins so far this season. |
 | 19 | `from exploded` | Reads from the CTE. |
 
-## 26. Staging model: stg_constructor_standings.sql
+## 28. Staging model: stg_constructor_standings.sql
 
 **File:** `dbt/models/staging/stg_constructor_standings.sql`
 
@@ -1906,7 +2804,7 @@ One row per team per round: the constructors' championship table after every rac
 | 18 | `try_cast(s.wins as integer)                   as wins` | Team wins so far this season. |
 | 19 | `from exploded` | Reads from the CTE. |
 
-## 27. Staging tests for the new tables: schema_phase2.yml
+## 29. Staging tests for the new tables: schema_phase2.yml
 
 **File:** `dbt/models/staging/schema_phase2.yml`
 
@@ -2135,7 +3033,7 @@ Tests for the five new staging models, in a second file so the first one stays e
 | 110 | `to: ref('stg_constructors')` | The parent model. |
 | 111 | `field: constructor_id` | The matching parent column. |
 
-## 28. Fact: fct_qualifying.sql
+## 30. Fact: fct_qualifying.sql
 
 **File:** `dbt/models/marts/fct_qualifying.sql`
 
@@ -2189,7 +3087,7 @@ Grain: one row per driver per qualifying session. Qualifying position and times 
 | 21 | `from qualifying as q` | Main table with the alias q. |
 | 22 | `inner join races on q.race_id = races.race_id` | Adds circuit_id by matching on race_id. |
 
-## 29. Fact: fct_pit_stops.sql
+## 31. Fact: fct_pit_stops.sql
 
 **File:** `dbt/models/marts/fct_pit_stops.sql`
 
@@ -2252,7 +3150,7 @@ Grain: one row per pit stop. It links to the same dimensions as the results fact
 | 26 | `and p.driver_id = results.driver_id` | ...and same driver. Together they find that driver's results row for the race. An inner join drops any pit stop with no matching result. |
 | 27 | `inner join races on p.race_id = races.race_id` | Adds circuit_id by matching on race_id. |
 
-## 30. Fact: fct_driver_standings.sql
+## 32. Fact: fct_driver_standings.sql
 
 **File:** `dbt/models/marts/fct_driver_standings.sql`
 
@@ -2294,7 +3192,7 @@ Grain: one row per driver per round. Drawing points against round gives the titl
 | 14 | `championship_position = 1 as is_championship_leader` | True for whoever leads the championship after that round. Used to draw the title fight. |
 | 15 | `from {{ ref('stg_driver_standings') }}` | Reads the staging model. |
 
-## 31. Fact: fct_constructor_standings.sql
+## 33. Fact: fct_constructor_standings.sql
 
 **File:** `dbt/models/marts/fct_constructor_standings.sql`
 
@@ -2336,7 +3234,7 @@ Grain: one row per team per round. The same pattern as the driver version.
 | 14 | `championship_position = 1 as is_championship_leader` | True for the team leading the constructors' championship. |
 | 15 | `from {{ ref('stg_constructor_standings') }}` | Reads the staging model. |
 
-## 32. Singular test: assert_pit_stop_durations_positive.sql
+## 34. Singular test: assert_pit_stop_durations_positive.sql
 
 **File:** `dbt/tests/assert_pit_stop_durations_positive.sql`
 
@@ -2354,7 +3252,666 @@ A second business-rule test. A pit stop cannot take zero or negative time.
 | 2 | `from {{ ref('fct_pit_stops') }}` | From the pit stop fact table. |
 | 3 | `where duration_seconds <= 0` | A pit stop with zero or negative duration is impossible, so any row returned fails the test. (A missing duration is not caught here, because NULL <= 0 is not true.) |
 
-## 33. Terminal commands you have used
+## 35. Staging model: stg_fastf1_laps.sql
+
+**File:** `dbt/models/staging/stg_fastf1_laps.sql`
+
+One row per driver per lap. Only renaming and type fixes. The raw table came from Parquet files whose columns FastF1 supplied as decimals, so whole-number columns are converted here.
+
+```sql
+  1  select
+  2      race_id || '-' || driver_number || '-' || cast(lap_number as integer) as lap_id,
+  3      race_id,
+  4      driver_code,
+  5      driver_number,
+  6      team_name,
+  7      cast(lap_number as integer)           as lap_number,
+  8      cast(stint_number as integer)         as stint_number,
+  9      compound,
+ 10      cast(tyre_age_laps as integer)        as tyre_age_laps,
+ 11      fresh_tyre                            as is_fresh_tyre,
+ 12      cast("position" as integer)           as running_position,
+ 13      track_status,
+ 14      is_accurate,
+ 15      is_deleted,
+ 16      try_cast(is_personal_best as boolean) as is_personal_best,
+ 17      speed_i1_kmh,
+ 18      speed_i2_kmh,
+ 19      speed_finish_kmh,
+ 20      speed_trap_kmh,
+ 21      lap_time_seconds,
+ 22      sector1_seconds,
+ 23      sector2_seconds,
+ 24      sector3_seconds,
+ 25      pit_out_session_seconds,
+ 26      pit_in_session_seconds,
+ 27      lap_start_session_seconds,
+ 28      lap_end_session_seconds
+ 29  from {{ source('raw', 'fastf1_laps') }}
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `select` | The query. It only renames and converts columns, which is the job of staging. |
+| 2 | `race_id \|\| '-' \|\| driver_number \|\| '-' \|\| cast(lap_number as integer) as lap_id,` | A unique key for each lap: race, car number and lap number joined with dashes. We use the car number (not the driver code) because it is guaranteed unique within a race. |
+| 3 | `race_id,` | The race key, already built the same way as in dbt when we saved the files. |
+| 4 | `driver_code,` | The three-letter code, such as VER. This is what we will match to dim_driver. |
+| 5 | `driver_number,` | The car number. |
+| 6 | `team_name,` | Team name as FastF1 spells it. We will get the real team id through the race results instead. |
+| 7 | `cast(lap_number as integer)           as lap_number,` | Lap number. It arrived as a decimal (1.0), so we convert it to a whole number. |
+| 8 | `cast(stint_number as integer)         as stint_number,` | Which tyre stint the lap belongs to, as a whole number. |
+| 9 | `compound,` | Tyre type: SOFT, MEDIUM, HARD, INTERMEDIATE or WET. |
+| 10 | `cast(tyre_age_laps as integer)        as tyre_age_laps,` | How many laps old this set of tyres is, including this lap. A set that was used in qualifying starts above 1, which matters for degradation. |
+| 11 | `fresh_tyre                            as is_fresh_tyre,` | Renamed with an is_ prefix, our convention for true/false columns. |
+| 12 | `cast("position" as integer)           as running_position,` | The running position at the end of the lap. Position is a SQL word, so it is quoted when read and renamed to running_position to avoid confusion. |
+| 13 | `track_status,` | Text code showing the track conditions during the lap. 1 means clear all lap; other digits mean a yellow flag, safety car and so on were shown at some point. |
+| 14 | `is_accurate,` | FastF1's own reliability check for the lap time. |
+| 15 | `is_deleted,` | True if race control deleted the lap time. |
+| 16 | `try_cast(is_personal_best as boolean) as is_personal_best,` | try_cast turns the column into true/false. In the 2018 files this column was saved as text, and try_cast fixes that without crashing. |
+| 17 | `speed_i1_kmh,` | Speed at the first intermediate timing point, km/h. |
+| 18 | `speed_i2_kmh,` | Speed at the second intermediate point. |
+| 19 | `speed_finish_kmh,` | Speed at the finish line. |
+| 20 | `speed_trap_kmh,` | Speed-trap speed. |
+| 21 | `lap_time_seconds,` | Lap time in seconds. |
+| 22 | `sector1_seconds,` | Sector 1 time in seconds. |
+| 23 | `sector2_seconds,` | Sector 2 time in seconds. |
+| 24 | `sector3_seconds,` | Sector 3 time in seconds. |
+| 25 | `pit_out_session_seconds,` | Session clock when the car left the pits. Only filled on out-laps. |
+| 26 | `pit_in_session_seconds,` | Session clock when the car entered the pits. Only filled on in-laps. |
+| 27 | `lap_start_session_seconds,` | Session clock at the start of the lap. |
+| 28 | `lap_end_session_seconds` | Session clock at the end of the lap. |
+| 29 | `from {{ source('raw', 'fastf1_laps') }}` | Reads the raw FastF1 laps table declared in sources.yml. |
+
+## 36. Staging model: stg_fastf1_weather.sql
+
+**File:** `dbt/models/staging/stg_fastf1_weather.sql`
+
+One row per weather reading, roughly one per minute.
+
+```sql
+  1  select
+  2      race_id || '-' || cast(session_seconds as bigint) as weather_id,
+  3      race_id,
+  4      session_seconds,
+  5      air_temp_c,
+  6      track_temp_c,
+  7      humidity_pct,
+  8      pressure_mbar,
+  9      is_raining,
+ 10      wind_speed_ms,
+ 11      wind_direction_deg
+ 12  from {{ source('raw', 'fastf1_weather') }}
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `select` | The query. |
+| 2 | `race_id \|\| '-' \|\| cast(session_seconds as bigint) as weather_id,` | A unique key: race plus the whole second of the session at which the reading was taken. Readings are about a minute apart, so this does not repeat. |
+| 3 | `race_id,` | The race key. |
+| 4 | `session_seconds,` | How far into the session the reading was taken, in seconds. |
+| 5 | `air_temp_c,` | Air temperature in degrees Celsius. |
+| 6 | `track_temp_c,` | Track surface temperature in degrees Celsius. |
+| 7 | `humidity_pct,` | Relative humidity in percent. |
+| 8 | `pressure_mbar,` | Air pressure in millibars. |
+| 9 | `is_raining,` | True if it was raining at that reading. |
+| 10 | `wind_speed_ms,` | Wind speed in metres per second. |
+| 11 | `wind_direction_deg` | Wind direction in degrees. |
+| 12 | `from {{ source('raw', 'fastf1_weather') }}` | Reads the raw weather table. |
+
+## 37. Staging model: stg_fastf1_race_control.sql
+
+**File:** `dbt/models/staging/stg_fastf1_race_control.sql`
+
+One row per race control message. These messages have no natural id, so we create one with a window function.
+
+```sql
+  1  select
+  2      race_id || '-' || row_number() over (
+  3          partition by race_id order by message_time, category, message
+  4      ) as message_id,
+  5      race_id,
+  6      message_time,
+  7      category,
+  8      message,
+  9      flag,
+ 10      scope,
+ 11      cast(sector as integer) as sector,
+ 12      driver_number,
+ 13      lap_number
+ 14  from {{ source('raw', 'fastf1_race_control') }}
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `select` | The query. |
+| 2 | `race_id \|\| '-' \|\| row_number() over (` | Builds a unique key from the race and a running number. row_number() is a WINDOW FUNCTION that numbers rows 1, 2, 3 and so on. |
+| 3 | `partition by race_id order by message_time, category, message` | partition by race_id restarts the numbering for each race, and order by puts messages in time order. The extra columns after message_time break ties so the numbering is always the same. |
+| 4 | `) as message_id,` | Closes the window and names the column. |
+| 5 | `race_id,` | The race key. |
+| 6 | `message_time,` | The real clock time of the message. |
+| 7 | `category,` | The kind of message: Flag, SafetyCar, Drs, Other and so on. |
+| 8 | `message,` | The message text. |
+| 9 | `flag,` | The flag colour when the message is about a flag. Empty for other messages. |
+| 10 | `scope,` | Whether the message applies to the track, a sector or a driver. |
+| 11 | `cast(sector as integer) as sector,` | The track sector concerned, converted to a whole number. |
+| 12 | `driver_number,` | The car number the message is about, if any. |
+| 13 | `lap_number` | The lap number when the message was issued. |
+| 14 | `from {{ source('raw', 'fastf1_race_control') }}` | Reads the raw race control table. |
+
+## 38. Staging model: stg_fastf1_track_status.sql
+
+**File:** `dbt/models/staging/stg_fastf1_track_status.sql`
+
+One row per change of track status (green, yellow, safety car and so on).
+
+```sql
+  1  select
+  2      race_id || '-' || row_number() over (
+  3          partition by race_id order by session_seconds, status_code
+  4      ) as status_id,
+  5      race_id,
+  6      session_seconds,
+  7      status_code,
+  8      status_message
+  9  from {{ source('raw', 'fastf1_track_status') }}
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `select` | The query. |
+| 2 | `race_id \|\| '-' \|\| row_number() over (` | Builds a unique key from the race and a running number, as in the race control model. |
+| 3 | `partition by race_id order by session_seconds, status_code` | Numbers the rows within each race in time order. |
+| 4 | `) as status_id,` | Closes the window and names the column. |
+| 5 | `race_id,` | The race key. |
+| 6 | `session_seconds,` | When the status began, in seconds since the start of the session. |
+| 7 | `status_code,` | The status code: 1 clear, 2 yellow flag, 4 safety car, 5 red flag, 6 virtual safety car deployed, 7 virtual safety car ending. |
+| 8 | `status_message` | The status in words. |
+| 9 | `from {{ source('raw', 'fastf1_track_status') }}` | Reads the raw track status table. |
+
+## 39. Staging tests for FastF1: schema_fastf1.yml
+
+**File:** `dbt/models/staging/schema_fastf1.yml`
+
+Key and relationship tests for the four FastF1 staging models.
+
+```yaml
+  1  version: 2
+  2  
+  3  models:
+  4    - name: stg_fastf1_laps
+  5      columns:
+  6        - name: lap_id
+  7          tests: [unique, not_null]
+  8        - name: race_id
+  9          tests:
+ 10            - not_null
+ 11            - relationships:
+ 12                arguments:
+ 13                  to: ref('stg_races')
+ 14                  field: race_id
+ 15  
+ 16    - name: stg_fastf1_weather
+ 17      columns:
+ 18        - name: weather_id
+ 19          tests: [unique, not_null]
+ 20        - name: race_id
+ 21          tests:
+ 22            - not_null
+ 23            - relationships:
+ 24                arguments:
+ 25                  to: ref('stg_races')
+ 26                  field: race_id
+ 27  
+ 28    - name: stg_fastf1_race_control
+ 29      columns:
+ 30        - name: message_id
+ 31          tests: [unique, not_null]
+ 32        - name: race_id
+ 33          tests:
+ 34            - not_null
+ 35            - relationships:
+ 36                arguments:
+ 37                  to: ref('stg_races')
+ 38                  field: race_id
+ 39  
+ 40    - name: stg_fastf1_track_status
+ 41      columns:
+ 42        - name: status_id
+ 43          tests: [unique, not_null]
+ 44        - name: race_id
+ 45          tests:
+ 46            - not_null
+ 47            - relationships:
+ 48                arguments:
+ 49                  to: ref('stg_races')
+ 50                  field: race_id
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `version: 2` | dbt property-file format version. |
+| 3 | `models:` | Starts the list of models. |
+| 4 | `- name: stg_fastf1_laps` | A staging model to test. |
+| 5 | `columns:` | Its columns. |
+| 6 | `- name: lap_id` | The made-up key column. |
+| 7 | `tests: [unique, not_null]` | No duplicates and no blanks. |
+| 8 | `- name: race_id` | A foreign key. |
+| 9 | `tests:` | A list of tests. |
+| 10 | `- not_null` | Must always be present. |
+| 11 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 12 | `arguments:` | The test's settings. |
+| 13 | `to: ref('stg_races')` | The parent model. |
+| 14 | `field: race_id` | The matching parent column. |
+| 16 | `- name: stg_fastf1_weather` | A staging model to test. |
+| 17 | `columns:` | Its columns. |
+| 18 | `- name: weather_id` | The made-up key column. |
+| 19 | `tests: [unique, not_null]` | No duplicates and no blanks. |
+| 20 | `- name: race_id` | A foreign key. |
+| 21 | `tests:` | A list of tests. |
+| 22 | `- not_null` | Must always be present. |
+| 23 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 24 | `arguments:` | The test's settings. |
+| 25 | `to: ref('stg_races')` | The parent model. |
+| 26 | `field: race_id` | The matching parent column. |
+| 28 | `- name: stg_fastf1_race_control` | A staging model to test. |
+| 29 | `columns:` | Its columns. |
+| 30 | `- name: message_id` | The made-up key column. |
+| 31 | `tests: [unique, not_null]` | No duplicates and no blanks. |
+| 32 | `- name: race_id` | A foreign key. |
+| 33 | `tests:` | A list of tests. |
+| 34 | `- not_null` | Must always be present. |
+| 35 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 36 | `arguments:` | The test's settings. |
+| 37 | `to: ref('stg_races')` | The parent model. |
+| 38 | `field: race_id` | The matching parent column. |
+| 40 | `- name: stg_fastf1_track_status` | A staging model to test. |
+| 41 | `columns:` | Its columns. |
+| 42 | `- name: status_id` | The made-up key column. |
+| 43 | `tests: [unique, not_null]` | No duplicates and no blanks. |
+| 44 | `- name: race_id` | A foreign key. |
+| 45 | `tests:` | A list of tests. |
+| 46 | `- not_null` | Must always be present. |
+| 47 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 48 | `arguments:` | The test's settings. |
+| 49 | `to: ref('stg_races')` | The parent model. |
+| 50 | `field: race_id` | The matching parent column. |
+
+## 40. Fact: fct_laps.sql
+
+**File:** `dbt/models/marts/fct_laps.sql`
+
+Grain: one row per driver per lap. The richest table in the warehouse and the base for tyre, pace and strategy analysis. It adds driver, team and circuit keys and a trustworthy is_clean_lap flag.
+
+```sql
+  1  with laps as (
+  2      select * from {{ ref('stg_fastf1_laps') }}
+  3  ),
+  4  
+  5  drivers as (
+  6      select driver_id, driver_code from {{ ref('stg_drivers') }}
+  7  ),
+  8  
+  9  results as (
+ 10      select race_id, driver_id, constructor_id from {{ ref('stg_results') }}
+ 11  ),
+ 12  
+ 13  races as (
+ 14      select race_id, circuit_id from {{ ref('stg_races') }}
+ 15  )
+ 16  
+ 17  select
+ 18      laps.lap_id,
+ 19      laps.race_id,
+ 20      drivers.driver_id,
+ 21      results.constructor_id,
+ 22      races.circuit_id,
+ 23      laps.lap_number,
+ 24      laps.stint_number,
+ 25      laps.compound,
+ 26      laps.tyre_age_laps,
+ 27      laps.is_fresh_tyre,
+ 28      laps.running_position,
+ 29      laps.track_status,
+ 30      laps.lap_time_seconds,
+ 31      laps.sector1_seconds,
+ 32      laps.sector2_seconds,
+ 33      laps.sector3_seconds,
+ 34      laps.speed_i1_kmh,
+ 35      laps.speed_i2_kmh,
+ 36      laps.speed_finish_kmh,
+ 37      laps.speed_trap_kmh,
+ 38      laps.pit_in_session_seconds is not null  as is_pit_in_lap,
+ 39      laps.pit_out_session_seconds is not null as is_pit_out_lap,
+ 40      coalesce(
+ 41          laps.is_accurate
+ 42          and not coalesce(laps.is_deleted, false)
+ 43          and laps.track_status = '1'
+ 44          and laps.pit_in_session_seconds is null
+ 45          and laps.pit_out_session_seconds is null
+ 46          and laps.lap_time_seconds is not null,
+ 47          false
+ 48      ) as is_clean_lap
+ 49  from laps
+ 50  left join drivers on laps.driver_code = drivers.driver_code
+ 51  left join results
+ 52      on laps.race_id = results.race_id
+ 53      and drivers.driver_id = results.driver_id
+ 54  inner join races on laps.race_id = races.race_id
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with laps as (` | A CTE holding the staged laps. |
+| 2 | `select * from {{ ref('stg_fastf1_laps') }}` | All columns from stg_fastf1_laps. |
+| 3 | `),` | Ends the CTE; the comma means another follows. |
+| 5 | `drivers as (` | A second CTE: drivers. |
+| 6 | `select driver_id, driver_code from {{ ref('stg_drivers') }}` | We only need the id and the three-letter code, to translate FastF1's code into our driver_id. |
+| 7 | `),` | Ends the CTE. |
+| 9 | `results as (` | A third CTE: race results. |
+| 10 | `select race_id, driver_id, constructor_id from {{ ref('stg_results') }}` | These give us the team each driver raced for in each race. |
+| 11 | `),` | Ends the CTE. |
+| 13 | `races as (` | A fourth CTE: races. |
+| 14 | `select race_id, circuit_id from {{ ref('stg_races') }}` | The race key and its circuit. |
+| 15 | `)` | Ends the CTE. |
+| 17 | `select` | The main query. |
+| 18 | `laps.lap_id,` | Primary key of the fact. |
+| 19 | `laps.race_id,` | Foreign key to dim_race. |
+| 20 | `drivers.driver_id,` | Foreign key to dim_driver, found by matching the driver code. |
+| 21 | `results.constructor_id,` | Foreign key to dim_constructor, found through the results. |
+| 22 | `races.circuit_id,` | Foreign key to dim_circuit. |
+| 23 | `laps.lap_number,` | Which lap of the race. |
+| 24 | `laps.stint_number,` | Which tyre stint. |
+| 25 | `laps.compound,` | Tyre compound. |
+| 26 | `laps.tyre_age_laps,` | Age of the tyres in laps. |
+| 27 | `laps.is_fresh_tyre,` | Whether the tyres were new when fitted. |
+| 28 | `laps.running_position,` | Running position at the end of the lap. |
+| 29 | `laps.track_status,` | Track conditions code for the lap. |
+| 30 | `laps.lap_time_seconds,` | Lap time in seconds. |
+| 31 | `laps.sector1_seconds,` | Sector 1 time. |
+| 32 | `laps.sector2_seconds,` | Sector 2 time. |
+| 33 | `laps.sector3_seconds,` | Sector 3 time. |
+| 34 | `laps.speed_i1_kmh,` | Speed at the first intermediate point. |
+| 35 | `laps.speed_i2_kmh,` | Speed at the second intermediate point. |
+| 36 | `laps.speed_finish_kmh,` | Speed at the finish line. |
+| 37 | `laps.speed_trap_kmh,` | Speed-trap speed. |
+| 38 | `laps.pit_in_session_seconds is not null  as is_pit_in_lap,` | A true/false flag: is there a pit-in time? Those laps end in the pits, so they are slow. |
+| 39 | `laps.pit_out_session_seconds is not null as is_pit_out_lap,` | True when the car left the pits on this lap. Out-laps are slow too. |
+| 40 | `coalesce(` | Starts the clean-lap flag. A clean lap is one we can trust for measuring pace and tyre wear. coalesce(x, false) turns any unknown result into false. |
+| 41 | `laps.is_accurate` | The lap time must be marked reliable by FastF1... |
+| 42 | `and not coalesce(laps.is_deleted, false)` | ...and must not have been deleted by race control... |
+| 43 | `and laps.track_status = '1'` | ...and the whole lap must have been under green flag conditions (track status 1)... |
+| 44 | `and laps.pit_in_session_seconds is null` | ...and it must not be an in-lap... |
+| 45 | `and laps.pit_out_session_seconds is null` | ...or an out-lap... |
+| 46 | `and laps.lap_time_seconds is not null,` | ...and a lap time must exist. |
+| 47 | `false` | The fallback value for coalesce. |
+| 48 | `) as is_clean_lap` | Closes coalesce and names the column. This one flag is what lets the tyre degradation analysis ignore safety-car laps, pit laps and the first lap. |
+| 49 | `from laps` | The laps CTE is the main table. |
+| 50 | `left join drivers on laps.driver_code = drivers.driver_code` | Adds the driver id by matching codes. A LEFT join keeps every lap even when no driver matches, so a not_null test can reveal the problem. An inner join would hide missing laps silently. |
+| 51 | `left join results` | Adds the team, again with a left join. |
+| 52 | `on laps.race_id = results.race_id` | Match on the same race... |
+| 53 | `and drivers.driver_id = results.driver_id` | ...and the same driver. |
+| 54 | `inner join races on laps.race_id = races.race_id` | Adds the circuit. An inner join is fine here because every race exists. |
+
+## 41. Fact: fct_stints.sql
+
+**File:** `dbt/models/marts/fct_stints.sql`
+
+Grain: one row per driver per tyre stint. Built by summarising fct_laps, which makes it a fact derived from another fact (an aggregate fact).
+
+```sql
+  1  select
+  2      race_id || '-' || driver_id || '-' || stint_number as stint_id,
+  3      race_id,
+  4      driver_id,
+  5      constructor_id,
+  6      circuit_id,
+  7      stint_number,
+  8      max(compound)                                      as compound,
+  9      min(lap_number)                                    as first_lap,
+ 10      max(lap_number)                                    as last_lap,
+ 11      count(*)                                           as laps_in_stint,
+ 12      min(tyre_age_laps)                                 as tyre_age_at_start,
+ 13      max(tyre_age_laps)                                 as tyre_age_at_end,
+ 14      arg_min(is_fresh_tyre, lap_number)                 as started_on_new_tyres,
+ 15      count(*) filter (where is_clean_lap)               as clean_laps,
+ 16      avg(lap_time_seconds) filter (where is_clean_lap)  as avg_clean_lap_seconds,
+ 17      min(lap_time_seconds) filter (where is_clean_lap)  as fastest_clean_lap_seconds
+ 18  from {{ ref('fct_laps') }}
+ 19  where stint_number is not null
+ 20  group by race_id, driver_id, constructor_id, circuit_id, stint_number
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `select` | The query. It builds a new table from fct_laps by grouping laps into stints. |
+| 2 | `race_id \|\| '-' \|\| driver_id \|\| '-' \|\| stint_number as stint_id,` | Unique key: race, driver and stint number joined together. |
+| 3 | `race_id,` | Grouping column: the race. |
+| 4 | `driver_id,` | Grouping column: the driver. |
+| 5 | `constructor_id,` | Grouping column: the team. |
+| 6 | `circuit_id,` | Grouping column: the circuit. |
+| 7 | `stint_number,` | Grouping column: the stint number. |
+| 8 | `max(compound)                                      as compound,` | The tyre compound. Every lap in a stint has the same compound, so max() simply picks it. |
+| 9 | `min(lap_number)                                    as first_lap,` | The first lap of the stint. |
+| 10 | `max(lap_number)                                    as last_lap,` | The last lap of the stint. |
+| 11 | `count(*)                                           as laps_in_stint,` | The stint length: count(*) counts the rows (laps) in each group. |
+| 12 | `min(tyre_age_laps)                                 as tyre_age_at_start,` | Tyre age when the stint began. A stint on used tyres starts above 1. |
+| 13 | `max(tyre_age_laps)                                 as tyre_age_at_end,` | Tyre age when the stint ended. |
+| 14 | `arg_min(is_fresh_tyre, lap_number)                 as started_on_new_tyres,` | arg_min(a, b) returns the value of a on the row where b is smallest, so this is 'was the tyre new on the first lap of the stint'. |
+| 15 | `count(*) filter (where is_clean_lap)               as clean_laps,` | How many laps in the stint were clean. FILTER (where ...) makes an aggregate count only the rows that pass the condition. |
+| 16 | `avg(lap_time_seconds) filter (where is_clean_lap)  as avg_clean_lap_seconds,` | The average lap time using only clean laps. This is the raw material for tyre degradation. |
+| 17 | `min(lap_time_seconds) filter (where is_clean_lap)  as fastest_clean_lap_seconds` | The fastest clean lap of the stint. |
+| 18 | `from {{ ref('fct_laps') }}` | Reads the laps fact table. |
+| 19 | `where stint_number is not null` | Ignores any lap with no stint number. |
+| 20 | `group by race_id, driver_id, constructor_id, circuit_id, stint_number` | GROUP BY collapses the laps into one row per driver per stint. |
+
+## 42. Fact: fct_weather.sql
+
+**File:** `dbt/models/marts/fct_weather.sql`
+
+Grain: one row per weather reading.
+
+```sql
+  1  with weather as (
+  2      select * from {{ ref('stg_fastf1_weather') }}
+  3  ),
+  4  
+  5  races as (
+  6      select race_id, circuit_id from {{ ref('stg_races') }}
+  7  )
+  8  
+  9  select
+ 10      w.weather_id,
+ 11      w.race_id,
+ 12      races.circuit_id,
+ 13      w.session_seconds,
+ 14      w.air_temp_c,
+ 15      w.track_temp_c,
+ 16      w.humidity_pct,
+ 17      w.pressure_mbar,
+ 18      w.is_raining,
+ 19      w.wind_speed_ms,
+ 20      w.wind_direction_deg
+ 21  from weather as w
+ 22  inner join races on w.race_id = races.race_id
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with weather as (` | A CTE with the staged weather readings. |
+| 2 | `select * from {{ ref('stg_fastf1_weather') }}` | All columns from the staging model. |
+| 3 | `),` | Ends the first CTE. |
+| 5 | `races as (` | A second CTE: races. |
+| 6 | `select race_id, circuit_id from {{ ref('stg_races') }}` | The race key and circuit. |
+| 7 | `)` | Ends the CTE. |
+| 9 | `select` | The main query. |
+| 10 | `w.weather_id,` | Primary key of the fact. |
+| 11 | `w.race_id,` | Foreign key to dim_race. |
+| 12 | `races.circuit_id,` | Foreign key to dim_circuit. |
+| 13 | `w.session_seconds,` | Seconds into the session. |
+| 14 | `w.air_temp_c,` | Air temperature. |
+| 15 | `w.track_temp_c,` | Track temperature. |
+| 16 | `w.humidity_pct,` | Humidity. |
+| 17 | `w.pressure_mbar,` | Air pressure. |
+| 18 | `w.is_raining,` | Whether it was raining. |
+| 19 | `w.wind_speed_ms,` | Wind speed. |
+| 20 | `w.wind_direction_deg` | Wind direction. |
+| 21 | `from weather as w` | The weather CTE with the alias w. |
+| 22 | `inner join races on w.race_id = races.race_id` | Adds the circuit by matching on race_id. |
+
+## 43. Fact: fct_race_control_events.sql
+
+**File:** `dbt/models/marts/fct_race_control_events.sql`
+
+Grain: one row per race control message. The text of these messages explains incidents, investigations and penalties.
+
+```sql
+  1  with messages as (
+  2      select * from {{ ref('stg_fastf1_race_control') }}
+  3  ),
+  4  
+  5  races as (
+  6      select race_id, circuit_id from {{ ref('stg_races') }}
+  7  )
+  8  
+  9  select
+ 10      m.message_id,
+ 11      m.race_id,
+ 12      races.circuit_id,
+ 13      m.message_time,
+ 14      m.lap_number,
+ 15      m.category,
+ 16      m.flag,
+ 17      m.scope,
+ 18      m.sector,
+ 19      m.driver_number,
+ 20      m.message,
+ 21      m.category = 'Flag'                                       as is_flag_message,
+ 22      m.category = 'SafetyCar'                                  as is_safety_car_message,
+ 23      coalesce(m.flag = 'RED', false)                           as is_red_flag,
+ 24      coalesce(m.flag in ('YELLOW', 'DOUBLE YELLOW'), false)    as is_yellow_flag
+ 25  from messages as m
+ 26  inner join races on m.race_id = races.race_id
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with messages as (` | A CTE with the staged messages. |
+| 2 | `select * from {{ ref('stg_fastf1_race_control') }}` | All columns from the staging model. |
+| 3 | `),` | Ends the first CTE. |
+| 5 | `races as (` | A second CTE: races. |
+| 6 | `select race_id, circuit_id from {{ ref('stg_races') }}` | The race key and circuit. |
+| 7 | `)` | Ends the CTE. |
+| 9 | `select` | The main query. |
+| 10 | `m.message_id,` | Primary key of the fact. |
+| 11 | `m.race_id,` | Foreign key to dim_race. |
+| 12 | `races.circuit_id,` | Foreign key to dim_circuit. |
+| 13 | `m.message_time,` | When the message was issued. |
+| 14 | `m.lap_number,` | The lap number at that moment. |
+| 15 | `m.category,` | The kind of message. |
+| 16 | `m.flag,` | The flag colour, if any. |
+| 17 | `m.scope,` | Track, sector or driver. |
+| 18 | `m.sector,` | The sector, if any. |
+| 19 | `m.driver_number,` | The car the message is about. |
+| 20 | `m.message,` | The message text, which carries the detail (for example the reason for an investigation). |
+| 21 | `m.category = 'Flag'                                       as is_flag_message,` | True for flag messages. |
+| 22 | `m.category = 'SafetyCar'                                  as is_safety_car_message,` | True for safety car messages (this includes virtual safety cars). |
+| 23 | `coalesce(m.flag = 'RED', false)                           as is_red_flag,` | True for red flags. coalesce turns an unknown into false. |
+| 24 | `coalesce(m.flag in ('YELLOW', 'DOUBLE YELLOW'), false)    as is_yellow_flag` | True for single or double yellow flags. IN (...) means 'equals any of these'. |
+| 25 | `from messages as m` | The messages CTE with the alias m. |
+| 26 | `inner join races on m.race_id = races.race_id` | Adds the circuit by matching on race_id. |
+
+## 44. Fact: fct_track_status.sql
+
+**File:** `dbt/models/marts/fct_track_status.sql`
+
+Grain: one row per track status period. The lead() window function turns a list of status changes into periods with a duration, so you can say 'the safety car was out for 4 minutes'.
+
+```sql
+  1  with status as (
+  2      select * from {{ ref('stg_fastf1_track_status') }}
+  3  ),
+  4  
+  5  races as (
+  6      select race_id, circuit_id from {{ ref('stg_races') }}
+  7  )
+  8  
+  9  select
+ 10      s.status_id,
+ 11      s.race_id,
+ 12      races.circuit_id,
+ 13      s.session_seconds,
+ 14      s.status_code,
+ 15      s.status_message,
+ 16      lead(s.session_seconds) over (
+ 17          partition by s.race_id order by s.session_seconds, s.status_code
+ 18      ) - s.session_seconds                  as duration_seconds,
+ 19      s.status_code = '4'                    as is_safety_car,
+ 20      s.status_code in ('6', '7')            as is_virtual_safety_car,
+ 21      s.status_code = '5'                    as is_red_flag,
+ 22      s.status_code = '2'                    as is_yellow_flag
+ 23  from status as s
+ 24  inner join races on s.race_id = races.race_id
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with status as (` | A CTE with the staged track status rows. |
+| 2 | `select * from {{ ref('stg_fastf1_track_status') }}` | All columns from the staging model. |
+| 3 | `),` | Ends the first CTE. |
+| 5 | `races as (` | A second CTE: races. |
+| 6 | `select race_id, circuit_id from {{ ref('stg_races') }}` | The race key and circuit. |
+| 7 | `)` | Ends the CTE. |
+| 9 | `select` | The main query. |
+| 10 | `s.status_id,` | Primary key of the fact. |
+| 11 | `s.race_id,` | Foreign key to dim_race. |
+| 12 | `races.circuit_id,` | Foreign key to dim_circuit. |
+| 13 | `s.session_seconds,` | When this status began. |
+| 14 | `s.status_code,` | The status code. |
+| 15 | `s.status_message,` | The status in words. |
+| 16 | `lead(s.session_seconds) over (` | lead() is a window function that looks at the NEXT row. It is the opposite of lag(). The next row's start time is when this status ended... |
+| 17 | `partition by s.race_id order by s.session_seconds, s.status_code` | ...partitioned by race and in time order... |
+| 18 | `) - s.session_seconds                  as duration_seconds,` | ...and subtracting this row's start time gives how long the status lasted. The last row of a race has no next row, so it stays empty. |
+| 19 | `s.status_code = '4'                    as is_safety_car,` | True while the safety car is out. |
+| 20 | `s.status_code in ('6', '7')            as is_virtual_safety_car,` | True while a virtual safety car is deployed or ending. |
+| 21 | `s.status_code = '5'                    as is_red_flag,` | True during a red flag. |
+| 22 | `s.status_code = '2'                    as is_yellow_flag` | True during a yellow flag. |
+| 23 | `from status as s` | The status CTE with the alias s. |
+| 24 | `inner join races on s.race_id = races.race_id` | Adds the circuit by matching on race_id. |
+
+## 45. Singular test with a warning: assert_every_race_has_laps.sql
+
+**File:** `dbt/tests/assert_every_race_has_laps.sql`
+
+Checks coverage: does every race in the warehouse have lap data? Written as a warning, because FastF1 may not supply every race and we would rather document a gap than fail the build.
+
+```sql
+  1  {{ config(severity='warn') }}
+  2  
+  3  select
+  4      races.race_id,
+  5      races.race_name
+  6  from {{ ref('dim_race') }} as races
+  7  left join (
+  8      select distinct race_id from {{ ref('fct_laps') }}
+  9  ) as laps
+ 10      on races.race_id = laps.race_id
+ 11  where laps.race_id is null
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `{{ config(severity='warn') }}` | Sets this test's severity to warn. A failure shows a warning but does not fail the run. We use warn for known gaps in the source data, such as races FastF1 cannot supply. |
+| 3 | `select` | Select the races that have a problem. |
+| 4 | `races.race_id,` | Which race. |
+| 5 | `races.race_name` | Its name. |
+| 6 | `from {{ ref('dim_race') }} as races` | Starts from every race in the race dimension. |
+| 7 | `left join (` | A left join keeps all races, even ones with no laps. |
+| 8 | `select distinct race_id from {{ ref('fct_laps') }}` | The set of races that do have laps. DISTINCT removes duplicates. |
+| 9 | `) as laps` | Closes the subquery and gives it the alias laps. |
+| 10 | `on races.race_id = laps.race_id` | Matches races to the races that have laps. |
+| 11 | `where laps.race_id is null` | Keeps only races with no match, in other words races with no lap data. Each one returned is a coverage gap worth documenting. |
+
+## 46. Terminal commands you have used
 
 | Command | What it does |
 |---|---|
@@ -2378,10 +3935,11 @@ A second business-rule test. A pit stop cannot take zero or negative time.
 | `dbt run --select marts --profiles-dir .` | Builds only the models in the marts folder. --select lets you build part of the project. |
 | `unzip -o file.zip` | Unpacks a zip file into the current folder. -o overwrites existing files without asking. |
 | `dbt run --select stg_qualifying+` | The + means 'and everything downstream of it'. Builds that model plus every model that depends on it. +model means upstream instead. |
+| `python script.py --season 2024 --round 1` | Options after the script name (here --season and --round) are read by argparse inside the script. Running one race first is the safest way to test a long download. |
 | `caffeinate -i python script.py` | Keeps your Mac awake while a long script runs. Without it, the Mac may sleep and the download stalls. |
 | `python -c "..."` | Runs a one-line Python command without making a file. Handy for quick checks. |
 
-## 34. Reusable patterns: doing the next one on your own
+## 47. Reusable patterns: doing the next one on your own
 
 ### A. Add a new API extractor
 
@@ -2426,7 +3984,7 @@ A second business-rule test. A pit stop cannot take zero or negative time.
 4. Read the first red error lines, not the last ones.
 5. Make it smaller: run on one season, or one model with dbt run --select stg_results.
 
-## 35. Problems you hit and what they taught
+## 48. Problems you hit and what they taught
 
 | What you saw | Why it happened | Fix |
 |---|---|---|
@@ -2441,14 +3999,16 @@ A second business-rule test. A pit stop cannot take zero or negative time.
 | dbt deprecation warning on relationships tests | Newer dbt wants test settings nested under arguments. | Add the arguments: level (done in schema.yml above). |
 | dbt/.user.yml was committed | dbt writes a local anonymous-id file. | Add it to .gitignore and run git rm --cached dbt/.user.yml. |
 
-## 36. Data model
+## 49. Data model
 
 The star schema design is in [data-model.md](data-model.md).
 
 ![Star schema](data-model.png)
 
-## 37. Change log
+## 50. Change log
 
+- **5 Dec 2026:** Version 6. FastF1 transformations: four staging models and five new facts (fct_laps, fct_stints, fct_weather, fct_race_control_events, fct_track_status), plus a warn-level coverage test.
+- **5 Dec 2026:** Version 5. Phase 2 verified (18 models, 101 tests passing). Adds the FastF1 extractor and loader (laps, tyres, weather, race control, track status). Staging models come after the first load.
 - **5 Dec 2026:** Version 4. Phase 2 transformations: five staging models, the lap_time_to_seconds macro, and four new facts (fct_qualifying, fct_pit_stops, fct_driver_standings, fct_constructor_standings) with tests.
 - **5 Dec 2026:** Version 3. Adds ingestion/jolpica_extra.py (qualifying, sprints, pit stops, standings) and rewrites the loader to load six raw tables in a loop. Staging models for the new tables come next.
 - **5 Dec 2026:** Version 2. Adds the marts layer: dim_driver, dim_constructor, dim_race, dim_circuit and fct_race_results, with descriptions and 19 new tests (34 in total), plus a singular test.

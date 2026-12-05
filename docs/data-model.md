@@ -27,6 +27,20 @@ erDiagram
     DIM_DRIVER ||--o{ FCT_DRIVER_STANDINGS : "driver_id"
     DIM_RACE ||--o{ FCT_DRIVER_STANDINGS : "race_id"
     DIM_CONSTRUCTOR ||--o{ FCT_CONSTRUCTOR_STANDINGS : "constructor_id"
+    DIM_DRIVER ||--o{ FCT_LAPS : "driver_id"
+    DIM_CONSTRUCTOR ||--o{ FCT_LAPS : "constructor_id"
+    DIM_RACE ||--o{ FCT_LAPS : "race_id"
+    DIM_CIRCUIT ||--o{ FCT_LAPS : "circuit_id"
+    DIM_DRIVER ||--o{ FCT_STINTS : "driver_id"
+    DIM_CONSTRUCTOR ||--o{ FCT_STINTS : "constructor_id"
+    DIM_RACE ||--o{ FCT_STINTS : "race_id"
+    DIM_CIRCUIT ||--o{ FCT_STINTS : "circuit_id"
+    DIM_RACE ||--o{ FCT_WEATHER : "race_id"
+    DIM_CIRCUIT ||--o{ FCT_WEATHER : "circuit_id"
+    DIM_RACE ||--o{ FCT_RACE_CONTROL_EVENTS : "race_id"
+    DIM_CIRCUIT ||--o{ FCT_RACE_CONTROL_EVENTS : "circuit_id"
+    DIM_RACE ||--o{ FCT_TRACK_STATUS : "race_id"
+    DIM_CIRCUIT ||--o{ FCT_TRACK_STATUS : "circuit_id"
     DIM_RACE ||--o{ FCT_CONSTRUCTOR_STANDINGS : "race_id"
 
     DIM_DRIVER {
@@ -141,6 +155,11 @@ erDiagram
 | `fct_pit_stops` | One row per pit stop | `pit_stop_id` | stop_number, lap_number, duration_seconds, local_time |
 | `fct_driver_standings` | One row per driver per round | `standing_id` | season, round, championship_position, points, wins, points_scored_in_round, is_championship_leader |
 | `fct_constructor_standings` | One row per team per round | `standing_id` | season, round, championship_position, points, wins, points_scored_in_round, is_championship_leader |
+| `fct_laps` | One row per driver per lap | `lap_id` | lap_number, stint_number, compound, tyre_age_laps, running_position, lap_time_seconds, sectors, speeds, is_clean_lap |
+| `fct_stints` | One row per driver per tyre stint | `stint_id` | compound, first_lap, last_lap, laps_in_stint, tyre_age_at_start, avg_clean_lap_seconds |
+| `fct_weather` | One row per weather reading | `weather_id` | air_temp_c, track_temp_c, humidity_pct, is_raining, wind_speed_ms |
+| `fct_race_control_events` | One row per race control message | `message_id` | category, flag, message, lap_number, is_safety_car_message, is_red_flag |
+| `fct_track_status` | One row per track status period | `status_id` | status_code, duration_seconds, is_safety_car, is_virtual_safety_car, is_red_flag |
 
 ## Bus matrix
 
@@ -153,14 +172,18 @@ Which fact uses which dimension. Facts that share dimensions can be compared and
 | `fct_pit_stops` | Yes | Yes | Yes | Yes |
 | `fct_driver_standings` | Yes | - | Yes | - |
 | `fct_constructor_standings` | - | Yes | Yes | - |
+| `fct_laps` | Yes | Yes | Yes | Yes |
+| `fct_stints` | Yes | Yes | Yes | Yes |
+| `fct_weather` | - | - | Yes | Yes |
+| `fct_race_control_events` | - | - | Yes | Yes |
+| `fct_track_status` | - | - | Yes | Yes |
 
 ## Planned facts
 
 | Table | Grain | Columns |
 |---|---|---|
-| `fct_laps` | One row per driver per lap | race_id, driver_id, lap, position, lap_time_seconds |
-| `fct_stints` | One row per tyre stint | race_id, driver_id, stint_number, compound, tyre_age_at_start |
-| `fct_weather` | One row per weather reading | race_id, timestamp, air_temp, track_temp, rain |
+| `fct_telemetry_sample` | One row per sampled telemetry reading | race_id, driver_id, lap_number, time, speed, throttle, brake, gear |
+| `fct_sprint_results` | One row per driver per sprint | race_id, driver_id, grid_position, finish_position, points |
 
 ## Design decisions
 

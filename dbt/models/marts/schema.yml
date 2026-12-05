@@ -291,3 +291,264 @@ models:
         description: Points the team added since the previous round.
       - name: is_championship_leader
         description: True when the team leads the constructors championship after this round.
+
+  - name: fct_laps
+    description: One row per driver per lap of a race (2018 onwards, where FastF1 has data). Lap and sector times, tyre compound and age, position and track conditions.
+    columns:
+      - name: lap_id
+        description: Unique key made of race_id, car number and lap number.
+        tests: [unique, not_null]
+      - name: race_id
+        description: Which race. Joins to dim_race.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_race')
+                field: race_id
+      - name: driver_id
+        description: Which driver. Joins to dim_driver.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_driver')
+                field: driver_id
+      - name: constructor_id
+        description: Which team the driver raced for. Joins to dim_constructor.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_constructor')
+                field: constructor_id
+      - name: circuit_id
+        description: Which circuit. Joins to dim_circuit.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_circuit')
+                field: circuit_id
+      - name: lap_number
+        description: Lap number within the race.
+      - name: stint_number
+        description: Which tyre stint the lap belongs to, where 1 is the first set of tyres.
+      - name: compound
+        description: Tyre compound used on the lap, such as SOFT, MEDIUM, HARD, INTERMEDIATE or WET.
+      - name: tyre_age_laps
+        description: Age of the tyre set in laps, including this lap. Used tyres start above 1.
+      - name: is_fresh_tyre
+        description: True when the tyre set was new when fitted.
+      - name: running_position
+        description: Race position at the end of the lap.
+      - name: track_status
+        description: Code for track conditions during the lap. 1 means clear all lap. Other digits mean yellow flag, safety car and so on.
+      - name: lap_time_seconds
+        description: Lap time in seconds.
+      - name: sector1_seconds
+        description: Sector 1 time in seconds.
+      - name: sector2_seconds
+        description: Sector 2 time in seconds.
+      - name: sector3_seconds
+        description: Sector 3 time in seconds.
+      - name: speed_i1_kmh
+        description: Speed at the first intermediate timing point in km/h.
+      - name: speed_i2_kmh
+        description: Speed at the second intermediate timing point in km/h.
+      - name: speed_finish_kmh
+        description: Speed at the finish line in km/h.
+      - name: speed_trap_kmh
+        description: Speed-trap speed in km/h.
+      - name: is_pit_in_lap
+        description: True when the lap ended in the pit lane.
+      - name: is_pit_out_lap
+        description: True when the car left the pit lane during this lap.
+      - name: is_clean_lap
+        description: True when the lap is reliable for pace analysis. Accurate, not deleted, entirely under green flag, not an in-lap or out-lap, and with a lap time.
+
+  - name: fct_stints
+    description: One row per driver per tyre stint. Compound, length, tyre age and average clean lap pace. The basis for tyre strategy and degradation analysis.
+    columns:
+      - name: stint_id
+        description: Unique key made of race_id, driver_id and stint number.
+        tests: [unique, not_null]
+      - name: race_id
+        description: Which race. Joins to dim_race.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_race')
+                field: race_id
+      - name: driver_id
+        description: Which driver. Joins to dim_driver.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_driver')
+                field: driver_id
+      - name: constructor_id
+        description: Which team the driver raced for. Joins to dim_constructor.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_constructor')
+                field: constructor_id
+      - name: circuit_id
+        description: Which circuit. Joins to dim_circuit.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_circuit')
+                field: circuit_id
+      - name: stint_number
+        description: Stint number within the race, where 1 is the first set of tyres.
+      - name: compound
+        description: Tyre compound used in the stint.
+      - name: first_lap
+        description: First lap of the stint.
+      - name: last_lap
+        description: Last lap of the stint.
+      - name: laps_in_stint
+        description: Number of laps in the stint.
+      - name: tyre_age_at_start
+        description: Age of the tyre set in laps on the first lap of the stint. Above 1 means used tyres.
+      - name: tyre_age_at_end
+        description: Age of the tyre set in laps on the last lap of the stint.
+      - name: started_on_new_tyres
+        description: True when the tyre set was new at the start of the stint.
+      - name: clean_laps
+        description: Number of clean laps in the stint, which are laps reliable for pace analysis.
+      - name: avg_clean_lap_seconds
+        description: Average lap time in seconds across clean laps in the stint.
+      - name: fastest_clean_lap_seconds
+        description: Fastest clean lap time in seconds in the stint.
+
+  - name: fct_weather
+    description: One row per weather reading during a race, roughly one per minute.
+    columns:
+      - name: weather_id
+        description: Unique key made of race_id and the second of the session.
+        tests: [unique, not_null]
+      - name: race_id
+        description: Which race. Joins to dim_race.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_race')
+                field: race_id
+      - name: circuit_id
+        description: Which circuit. Joins to dim_circuit.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_circuit')
+                field: circuit_id
+      - name: session_seconds
+        description: Seconds since the start of the session.
+      - name: air_temp_c
+        description: Air temperature in degrees Celsius.
+      - name: track_temp_c
+        description: Track surface temperature in degrees Celsius.
+      - name: humidity_pct
+        description: Relative humidity in percent.
+      - name: pressure_mbar
+        description: Air pressure in millibars.
+      - name: is_raining
+        description: True when rain was recorded.
+      - name: wind_speed_ms
+        description: Wind speed in metres per second.
+      - name: wind_direction_deg
+        description: Wind direction in degrees.
+
+  - name: fct_race_control_events
+    description: One row per race control message during a race. Flags, safety cars, investigations and penalties as announced by race control.
+    columns:
+      - name: message_id
+        description: Unique key made of race_id and a running number in time order.
+        tests: [unique, not_null]
+      - name: race_id
+        description: Which race. Joins to dim_race.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_race')
+                field: race_id
+      - name: circuit_id
+        description: Which circuit. Joins to dim_circuit.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_circuit')
+                field: circuit_id
+      - name: message_time
+        description: Clock time of the message.
+      - name: lap_number
+        description: Lap number when the message was issued.
+      - name: category
+        description: Kind of message, such as Flag, SafetyCar, Drs or Other.
+      - name: flag
+        description: Flag colour for flag messages, such as GREEN, YELLOW, DOUBLE YELLOW, RED or CHEQUERED.
+      - name: scope
+        description: Whether the message applies to the track, a sector or a driver.
+      - name: sector
+        description: Track sector the message refers to, if any.
+      - name: driver_number
+        description: Car number the message refers to, if any.
+      - name: message
+        description: The full message text, which often gives the reason for an incident or investigation.
+      - name: is_flag_message
+        description: True when the message is about a flag.
+      - name: is_safety_car_message
+        description: True when the message is about the safety car, including the virtual safety car.
+      - name: is_red_flag
+        description: True for red flag messages.
+      - name: is_yellow_flag
+        description: True for single or double yellow flag messages.
+
+  - name: fct_track_status
+    description: One row per track status period during a race (clear, yellow flag, safety car, virtual safety car, red flag), with how long each lasted.
+    columns:
+      - name: status_id
+        description: Unique key made of race_id and a running number in time order.
+        tests: [unique, not_null]
+      - name: race_id
+        description: Which race. Joins to dim_race.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_race')
+                field: race_id
+      - name: circuit_id
+        description: Which circuit. Joins to dim_circuit.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_circuit')
+                field: circuit_id
+      - name: session_seconds
+        description: Seconds since the start of the session when this status began.
+      - name: status_code
+        description: Status code. 1 clear, 2 yellow flag, 4 safety car, 5 red flag, 6 virtual safety car deployed, 7 virtual safety car ending.
+      - name: status_message
+        description: The status in words.
+      - name: duration_seconds
+        description: How long the status lasted before the next change. Empty for the last status of a race.
+      - name: is_safety_car
+        description: True while the safety car is deployed.
+      - name: is_virtual_safety_car
+        description: True while a virtual safety car is deployed or ending.
+      - name: is_red_flag
+        description: True during a red flag.
+      - name: is_yellow_flag
+        description: True during a yellow flag.

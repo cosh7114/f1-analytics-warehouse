@@ -6,3 +6,5 @@ __pycache__/
 target/
 logs/
 .user.yml
+.DS_Store
+*.zip

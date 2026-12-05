@@ -10,16 +10,16 @@ This document explains every line of every script in the project, so you can bui
 Jolpica F1 API
    |
    v
-ingestion/jolpica.py  (EXTRACT: downloads JSON, one file per season)
+ingestion/jolpica.py and jolpica_extra.py  (EXTRACT: download JSON for results, qualifying, sprints, pit stops, standings)
    |
    v
-data/raw/results/*.json
+data/raw/<table>/*.json
    |
    v
-ingestion/load_to_duckdb.py  (LOAD: lands the files in schema raw)
+ingestion/load_to_duckdb.py  (LOAD: lands each folder as a table in schema raw)
    |
    v
-f1.duckdb  ->  raw.race_results
+f1.duckdb  ->  raw tables (race_results, qualifying, sprint, pit_stops, standings)
    |
    v
 dbt staging models  (TRANSFORM: clean views in schema staging)
@@ -39,6 +39,7 @@ f1-analytics-warehouse/
 |-- .gitignore
 |-- ingestion/
 |   |-- jolpica.py
+|   |-- jolpica_extra.py
 |   `-- load_to_duckdb.py
 |-- dbt/
 |   |-- dbt_project.yml
@@ -83,6 +84,8 @@ Tells Git which files to never track. Each line is a pattern. Keeping junk and s
   6  target/
   7  logs/
   8  .user.yml
+  9  .DS_Store
+ 10  *.zip
 ```
 
 | Line | Code | What it does |
@@ -95,6 +98,8 @@ Tells Git which files to never track. Each line is a pattern. Keeping junk and s
 | 6 | `target/` | dbt's output folder (compiled SQL, run results). dbt regenerates it on every run. |
 | 7 | `logs/` | dbt's log files. |
 | 8 | `.user.yml` | A small file dbt creates with an anonymous user id. It is local to your machine, so it should not be committed. |
+| 9 | `.DS_Store` | A hidden file macOS creates in every folder to remember how Finder shows it. Pure noise in a repository. |
+| 10 | `*.zip` | Zip files (like downloaded bundles) do not belong in Git. |
 
 ## 2. The extractor: ingestion/jolpica.py
 
@@ -218,45 +223,228 @@ EXTRACT step. Calls the free Jolpica F1 API, downloads race results season by se
 | 58 | `print(f"{season}: {len(races)} races saved")` | Reports how many races were saved. len() counts items in a list. |
 | 59 | `time.sleep(PAUSE)` | Short pause before the next season. |
 
-## 3. The loader: ingestion/load_to_duckdb.py
+## 3. The Phase 2 extractor: ingestion/jolpica_extra.py
 
-**File:** `ingestion/load_to_duckdb.py`
+**File:** `ingestion/jolpica_extra.py`
 
-LOAD step. Reads the JSON files from disk and loads them as-is into a table in DuckDB. 'Raw' means we do not clean anything yet; we only land the data.
+EXTRACT step for qualifying, sprint results, pit stops and the driver and constructor standings after every round. It reuses the retry helper from jolpica.py and is paced to stay under the API's hourly limit (about 570 requests, roughly 80 minutes). It is safe to stop and re-run.
 
 ```python
-  1  import duckdb
-  2  
-  3  con = duckdb.connect("f1.duckdb")
-  4  con.execute("CREATE SCHEMA IF NOT EXISTS raw")
-  5  con.execute("""
-  6      CREATE OR REPLACE TABLE raw.race_results AS
-  7      SELECT * FROM read_json_auto('data/raw/results/*.json', union_by_name = true)
-  8  """)
-  9  
- 10  print(con.execute("""
- 11      SELECT season, COUNT(*) AS races, SUM(len(Results)) AS driver_results
- 12      FROM raw.race_results
- 13      GROUP BY season ORDER BY season
- 14  """).fetchall())
+  1  import json
+  2  import pathlib
+  3  import sys
+  4  import time
+  5  
+  6  from jolpica import BASE, get_json
+  7  
+  8  RAW = pathlib.Path("data/raw")
+  9  SEASONS = range(2018, 2026)
+ 10  PAUSE = 8  # seconds between requests, keeps us under 500 requests an hour
+ 11  
+ 12  
+ 13  def polite_get(path: str, params: dict) -> dict:
+ 14      """Call the API, then wait. Every request in this file goes through here."""
+ 15      data = get_json(f"{BASE}/{path}.json", params)
+ 16      time.sleep(PAUSE)
+ 17      return data
+ 18  
+ 19  
+ 20  def fetch_races(path: str, child_key: str) -> list:
+ 21      """Fetch a paged endpoint where each race holds a list of rows under child_key."""
+ 22      races, offset = {}, 0
+ 23      while True:
+ 24          data = polite_get(path, {"limit": 100, "offset": offset})
+ 25          mr = data["MRData"]
+ 26          for race in mr["RaceTable"]["Races"]:
+ 27              key = race["round"]
+ 28              if key in races:  # a race can span two pages
+ 29                  races[key][child_key].extend(race[child_key])
+ 30              else:
+ 31                  races[key] = race
+ 32          offset += 100
+ 33          if offset >= int(mr["total"]):
+ 34              break
+ 35      return list(races.values())
+ 36  
+ 37  
+ 38  def fetch_standings(path: str) -> list:
+ 39      """Fetch the standings after one round. One page is enough (about 20 rows)."""
+ 40      data = polite_get(path, {"limit": 100})
+ 41      return data["MRData"]["StandingsTable"]["StandingsLists"]
+ 42  
+ 43  
+ 44  def save_once(target: pathlib.Path, fetch) -> None:
+ 45      """Run fetch() and save the result, unless the file already exists."""
+ 46      if target.exists():
+ 47          return
+ 48      rows = fetch()
+ 49      if not rows:
+ 50          print(f"  {target.parent.name}/{target.name}: no data, nothing saved")
+ 51          return
+ 52      target.parent.mkdir(parents=True, exist_ok=True)
+ 53      target.write_text(json.dumps(rows))
+ 54      print(f"  saved {target.relative_to(RAW)}")
+ 55  
+ 56  
+ 57  def rounds_for(season: int) -> list:
+ 58      """Read the round numbers from the results file we already downloaded."""
+ 59      races = json.loads((RAW / "results" / f"{season}.json").read_text())
+ 60      return [race["round"] for race in races]
+ 61  
+ 62  
+ 63  def main() -> None:
+ 64      for season in SEASONS:
+ 65          print(season)
+ 66          save_once(RAW / "qualifying" / f"{season}.json",
+ 67                    lambda: fetch_races(f"{season}/qualifying", "QualifyingResults"))
+ 68          save_once(RAW / "sprint" / f"{season}.json",
+ 69                    lambda: fetch_races(f"{season}/sprint", "SprintResults"))
+ 70          for rnd in rounds_for(season):
+ 71              tag = f"{season}_{int(rnd):02d}"
+ 72              save_once(RAW / "pitstops" / f"{tag}.json",
+ 73                        lambda: fetch_races(f"{season}/{rnd}/pitstops", "PitStops"))
+ 74              save_once(RAW / "driver_standings" / f"{tag}.json",
+ 75                        lambda: fetch_standings(f"{season}/{rnd}/driverstandings"))
+ 76              save_once(RAW / "constructor_standings" / f"{tag}.json",
+ 77                        lambda: fetch_standings(f"{season}/{rnd}/constructorstandings"))
+ 78  
+ 79  
+ 80  if __name__ == "__main__":
+ 81      try:
+ 82          main()
+ 83      except RuntimeError as err:
+ 84          print(f"Stopped: {err}")
+ 85          print("Still rate limited. Wait 15 to 30 minutes and run the script again. It resumes where it stopped.")
+ 86          sys.exit(1)
 ```
 
 | Line | Code | What it does |
 |---:|---|---|
-| 1 | `import duckdb` | Loads the DuckDB library (installed earlier with pip). |
-| 3 | `con = duckdb.connect("f1.duckdb")` | Opens a connection to the database file f1.duckdb, creating it if it does not exist. con is our handle for sending SQL. A DuckDB file can be opened by only one read/write program at a time (this is why DBeaver blocked us). |
-| 4 | `con.execute("CREATE SCHEMA IF NOT EXISTS raw")` | A schema is a folder inside a database. We create one called raw to hold untouched landing data. IF NOT EXISTS makes it safe to re-run. |
-| 5 | `con.execute("""` | Starts a SQL command. The triple quotes let the SQL span several lines. |
-| 6 | `CREATE OR REPLACE TABLE raw.race_results AS` | Builds the table raw.race_results (schema.table), replacing it if it exists. Re-running the script therefore rebuilds it cleanly. |
-| 7 | `SELECT * FROM read_json_auto('data/raw/results/*.json', union_by_name = true)` | Fills the table from the JSON files. read_json_auto works out the columns and types itself. The * in the path means 'all .json files' (the 8 seasons). union_by_name matches columns by name, not position, when stacking files. Each race becomes one row; nested objects become STRUCT columns and arrays become LIST columns (the Results column is a list of drivers). |
-| 8 | `""")` | Ends the SQL command. |
-| 10 | `print(con.execute("""` | Runs a check query and prints its result. |
-| 11 | `SELECT season, COUNT(*) AS races, SUM(len(Results)) AS driver_results` | For each season: COUNT(*) counts race rows; len(Results) is the number of drivers in one race; SUM adds them up. AS gives each result a readable name. |
-| 12 | `FROM raw.race_results` | Reads from the table we just built. |
-| 13 | `GROUP BY season ORDER BY season` | GROUP BY makes one output row per season; ORDER BY sorts them. |
-| 14 | `""").fetchall())` | fetchall() returns all result rows as a list of tuples, which print() displays. Sanity check: 2018 shows 21 races and 420 results because 21 x 20 drivers = 420. |
+| 1 | `import json` | Same JSON module as before. |
+| 2 | `import pathlib` | Paths as objects. |
+| 3 | `import sys` | Built-in module for talking to the Python program itself. We use it to exit with an error code. |
+| 4 | `import time` | For pauses. |
+| 6 | `from jolpica import BASE, get_json` | Reuses code from our other file instead of copying it. 'from jolpica import ...' loads jolpica.py and borrows BASE and get_json. It works because both files sit in the same folder, and because jolpica.py keeps its download loop under the if __name__ guard, so importing it does not start a download. |
+| 8 | `RAW = pathlib.Path("data/raw")` | The root folder for every raw download. |
+| 9 | `SEASONS = range(2018, 2026)` | The seasons to fetch, 2018 to 2025 (range stops before 2026). |
+| 10 | `PAUSE = 8  # seconds between requests, keeps us under 500 requests an hour` | Wait 8 seconds after every request. 3600 seconds divided by about 8.5 is roughly 420 requests an hour, under the API's limit of 500. |
+| 13 | `def polite_get(path: str, params: dict) -> dict:` | A small wrapper so that every request in this file waits afterwards. Putting the rule in one place means we cannot forget it. |
+| 14 | `"""Call the API, then wait. Every request in this file goes through here."""` | Docstring. |
+| 15 | `data = get_json(f"{BASE}/{path}.json", params)` | Builds the address (for example .../2022/qualifying.json) and calls the retry-safe helper from jolpica.py. |
+| 16 | `time.sleep(PAUSE)` | The polite pause. |
+| 17 | `return data` | Hands the response back to the caller. |
+| 20 | `def fetch_races(path: str, child_key: str) -> list:` | A reusable function for any endpoint whose response is a list of races, each holding a list of rows. child_key names that inner list: QualifyingResults, SprintResults or PitStops. One function serves three endpoints. |
+| 21 | `"""Fetch a paged endpoint where each race holds a list of rows under child_key."""` | Docstring. |
+| 22 | `races, offset = {}, 0` | An empty dictionary keyed by round number, and the page offset starting at 0. |
+| 23 | `while True:` | Keep requesting pages until we have everything. |
+| 24 | `data = polite_get(path, {"limit": 100, "offset": offset})` | Asks for up to 100 rows, skipping offset rows. |
+| 25 | `mr = data["MRData"]` | Shortcut to the wrapper key the API puts around everything. |
+| 26 | `for race in mr["RaceTable"]["Races"]:` | Loop over the races on this page. |
+| 27 | `key = race["round"]` | The round number identifies the race. |
+| 28 | `if key in races:  # a race can span two pages` | Have we met this race on an earlier page? |
+| 29 | `races[key][child_key].extend(race[child_key])` | Yes: add this page's rows to the inner list we already have. Using child_key as a variable is what lets the same code handle all three endpoints. |
+| 30 | `else:` | Otherwise... |
+| 31 | `races[key] = race` | ...store the race as it arrived. |
+| 32 | `offset += 100` | Move to the next page. |
+| 33 | `if offset >= int(mr["total"]):` | total is the number of rows that exist. Have we gone past the end? |
+| 34 | `break` | Yes: stop paging. |
+| 35 | `return list(races.values())` | Return the races as a plain list. |
+| 38 | `def fetch_standings(path: str) -> list:` | Standings have a different shape (StandingsTable instead of RaceTable) and are short, so they get their own simple function. |
+| 39 | `"""Fetch the standings after one round. One page is enough (about 20 rows)."""` | Docstring. |
+| 40 | `data = polite_get(path, {"limit": 100})` | A single request with the page size at its maximum. |
+| 41 | `return data["MRData"]["StandingsTable"]["StandingsLists"]` | Digs down to the standings list and returns it. |
+| 44 | `def save_once(target: pathlib.Path, fetch) -> None:` | Saves one result to one file, but only if the file does not exist yet. The parameter fetch is a function: in Python you can pass a function to another function. -> None means it returns nothing. |
+| 45 | `"""Run fetch() and save the result, unless the file already exists."""` | Docstring. |
+| 46 | `if target.exists():` | Already downloaded? |
+| 47 | `return` | Then do nothing and leave. Nothing is requested from the API. This is what makes the script resumable. |
+| 48 | `rows = fetch()` | Call the function we were given. This is the moment the API request happens. |
+| 49 | `if not rows:` | An empty list counts as False. Some endpoints return nothing (there were no sprint races in 2018 to 2020). |
+| 50 | `print(f"  {target.parent.name}/{target.name}: no data, nothing saved")` | Say so. We do not save empty files because they confuse the DuckDB loader. |
+| 51 | `return` | Leave without saving. |
+| 52 | `target.parent.mkdir(parents=True, exist_ok=True)` | Create the destination folder (for example data/raw/qualifying) if needed. target.parent is the folder part of the path. |
+| 53 | `target.write_text(json.dumps(rows))` | Convert to JSON text and save. |
+| 54 | `print(f"  saved {target.relative_to(RAW)}")` | Report progress. relative_to(RAW) shortens the path for display. |
+| 57 | `def rounds_for(season: int) -> list:` | Finds out which round numbers a season had. |
+| 58 | `"""Read the round numbers from the results file we already downloaded."""` | Docstring. This avoids spending API requests on information we already have. |
+| 59 | `races = json.loads((RAW / "results" / f"{season}.json").read_text())` | Reads the saved results file and turns the JSON text back into a Python list. json.loads is the reverse of json.dumps. |
+| 60 | `return [race["round"] for race in races]` | A list comprehension: a one-line loop that builds a list. It means 'for every race, take its round number'. |
+| 63 | `def main() -> None:` | The main routine. Naming it main is a convention. |
+| 64 | `for season in SEASONS:` | Work through each season. |
+| 65 | `print(season)` | Show which season we are on. |
+| 66 | `save_once(RAW / "qualifying" / f"{season}.json",` | Qualifying is fetched once per season and saved to data/raw/qualifying/2022.json and so on. The statement continues on the next line. |
+| 67 | `lambda: fetch_races(f"{season}/qualifying", "QualifyingResults"))` | A lambda is a tiny nameless function: 'when called, run fetch_races for this'. We pass it to save_once instead of running it now, so save_once can decide whether the request is needed at all. |
+| 68 | `save_once(RAW / "sprint" / f"{season}.json",` | Sprint results, once per season. |
+| 69 | `lambda: fetch_races(f"{season}/sprint", "SprintResults"))` | Same idea with the sprint endpoint. |
+| 70 | `for rnd in rounds_for(season):` | Pit stops and standings are fetched per round, so loop over the rounds of this season. |
+| 71 | `tag = f"{season}_{int(rnd):02d}"` | Builds a file name stem such as 2022_07. int(rnd) converts text to a number and :02d pads it to two digits, so files sort correctly (01, 02 ... 10). |
+| 72 | `save_once(RAW / "pitstops" / f"{tag}.json",` | One pit stop file per race. |
+| 73 | `lambda: fetch_races(f"{season}/{rnd}/pitstops", "PitStops"))` | Pit stops for this season and round. |
+| 74 | `save_once(RAW / "driver_standings" / f"{tag}.json",` | Driver championship table after this round. Fetching it after every round gives the points progression through the season. |
+| 75 | `lambda: fetch_standings(f"{season}/{rnd}/driverstandings"))` | The driver standings request. |
+| 76 | `save_once(RAW / "constructor_standings" / f"{tag}.json",` | Team championship table after this round. |
+| 77 | `lambda: fetch_standings(f"{season}/{rnd}/constructorstandings"))` | The constructor standings request. |
+| 80 | `if __name__ == "__main__":` | Run main() only when this file is executed directly. |
+| 81 | `try:` | Start of a try block: attempt something that might fail. |
+| 82 | `main()` | Run the whole download. |
+| 83 | `except RuntimeError as err:` | If get_json gave up after its retries it raises a RuntimeError. We catch it here and name it err. |
+| 84 | `print(f"Stopped: {err}")` | Show the reason. |
+| 85 | `print("Still rate limited. Wait 15 to 30 minutes and run the script again. It resumes where it stopped.")` | Tell the user what to do. Files already saved are skipped on the next run. |
+| 86 | `sys.exit(1)` | Exit with code 1, the convention for 'something went wrong'. |
 
-## 4. dbt project settings: dbt/dbt_project.yml
+## 4. The loader: ingestion/load_to_duckdb.py (version 2)
+
+**File:** `ingestion/load_to_duckdb.py`
+
+LOAD step. Now loads all six raw tables with one loop instead of one hand-written block. Adding a table later means adding one line to the dictionary.
+
+```python
+  1  import duckdb
+  2  
+  3  RAW = "data/raw"
+  4  TABLES = {
+  5      "race_results": "results",
+  6      "qualifying": "qualifying",
+  7      "sprint": "sprint",
+  8      "pit_stops": "pitstops",
+  9      "driver_standings": "driver_standings",
+ 10      "constructor_standings": "constructor_standings",
+ 11  }
+ 12  
+ 13  con = duckdb.connect("f1.duckdb")
+ 14  con.execute("CREATE SCHEMA IF NOT EXISTS raw")
+ 15  
+ 16  for table, folder in TABLES.items():
+ 17      con.execute(f"""
+ 18          CREATE OR REPLACE TABLE raw.{table} AS
+ 19          SELECT * FROM read_json_auto('{RAW}/{folder}/*.json', union_by_name = true)
+ 20      """)
+ 21      n = con.execute(f"SELECT COUNT(*) FROM raw.{table}").fetchone()[0]
+ 22      print(f"raw.{table}: {n} rows")
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `import duckdb` | Loads the DuckDB library. |
+| 3 | `RAW = "data/raw"` | The folder that holds all downloads. |
+| 4 | `TABLES = {` | A dictionary: a set of key and value pairs. Here the key is the table name and the value is the folder of JSON files that fills it. |
+| 5 | `"race_results": "results",` | raw.race_results is filled from data/raw/results. |
+| 6 | `"qualifying": "qualifying",` | Qualifying times for Q1, Q2 and Q3. |
+| 7 | `"sprint": "sprint",` | Sprint race results (2021 onwards). |
+| 8 | `"pit_stops": "pitstops",` | Every pit stop. |
+| 9 | `"driver_standings": "driver_standings",` | The drivers' championship after each round. |
+| 10 | `"constructor_standings": "constructor_standings",` | The teams' championship after each round. |
+| 11 | `}` | Ends the dictionary. |
+| 13 | `con = duckdb.connect("f1.duckdb")` | Opens (or creates) the database file. |
+| 14 | `con.execute("CREATE SCHEMA IF NOT EXISTS raw")` | Makes sure the raw schema exists. |
+| 16 | `for table, folder in TABLES.items():` | Loops through the dictionary. .items() hands us each key and value pair, which we call table and folder. |
+| 17 | `con.execute(f"""` | Starts a SQL command. The f in front means {table} and {folder} are replaced by their values, so this one block builds all six tables. |
+| 18 | `CREATE OR REPLACE TABLE raw.{table} AS` | Builds raw.race_results, then raw.qualifying, and so on, replacing any old copy. |
+| 19 | `SELECT * FROM read_json_auto('{RAW}/{folder}/*.json', union_by_name = true)` | Reads every JSON file in that folder. Same logic as before: * matches all files, and union_by_name lines up columns by name. |
+| 20 | `""")` | Ends the SQL command. |
+| 21 | `n = con.execute(f"SELECT COUNT(*) FROM raw.{table}").fetchone()[0]` | Counts the rows just loaded. fetchone() returns the first result row as a tuple, and [0] takes its first value. |
+| 22 | `print(f"raw.{table}: {n} rows")` | Prints a check, for example raw.race_results: 173 rows. |
+
+## 5. dbt project settings: dbt/dbt_project.yml
 
 **File:** `dbt/dbt_project.yml`
 
@@ -298,7 +486,7 @@ TRANSFORM step. This is the main settings file for the dbt project. YAML uses in
 | 15 | `+materialized: table` | Build these as real TABLES that store their data. Marts are queried by dashboards and the LLM, so they should be fast. Staging stays as cheap views. |
 | 16 | `+schema: marts` | Put the tables in a schema called marts. |
 
-## 5. dbt connection profile: dbt/profiles.yml
+## 6. dbt connection profile: dbt/profiles.yml
 
 **File:** `dbt/profiles.yml`
 
@@ -326,7 +514,7 @@ Tells dbt how to connect to the database. We keep it in the project folder (and 
 | 7 | `schema: main` | The default schema for models that do not set their own. main is DuckDB's default. |
 | 8 | `threads: 4` | How many models dbt may build in parallel. |
 
-## 6. Schema naming macro: dbt/macros/generate_schema_name.sql
+## 7. Schema naming macro: dbt/macros/generate_schema_name.sql
 
 **File:** `dbt/macros/generate_schema_name.sql`
 
@@ -352,7 +540,7 @@ A macro is a reusable Jinja function. This one overrides a built-in dbt macro th
 | 6 | `{%- endif -%}` | Ends the if block. |
 | 7 | `{%- endmacro %}` | Ends the macro. |
 
-## 7. Declaring the raw data: sources.yml
+## 8. Declaring the raw data: sources.yml
 
 **File:** `dbt/models/staging/sources.yml`
 
@@ -377,7 +565,7 @@ Tells dbt about tables that exist already (loaded by our Python script) and that
 | 6 | `tables:` | The tables in that schema. |
 | 7 | `- name: race_results` | The table raw.race_results created by load_to_duckdb.py. |
 
-## 8. Staging model: stg_races.sql
+## 9. Staging model: stg_races.sql
 
 **File:** `dbt/models/staging/stg_races.sql`
 
@@ -411,7 +599,7 @@ Staging models do light cleaning only: rename columns, fix data types, flatten n
 | 10 | `cast(date as date)                                       as race_date` | Converts the text '2018-03-25' into a true DATE. No trailing comma because it is the last column. |
 | 11 | `from {{ source('raw', 'race_results') }}` | Reads from the source we declared. dbt replaces this Jinja with raw.race_results and records the dependency for lineage. |
 
-## 9. Staging model: stg_results.sql
+## 10. Staging model: stg_results.sql
 
 **File:** `dbt/models/staging/stg_results.sql`
 
@@ -464,7 +652,7 @@ The key step of the project: raw has one row per race, with all the drivers insi
 | 20 | `try_cast(r.FastestLap.rank as integer)       as fastest_lap_rank` | Where the driver's fastest lap ranked in the race (1 = fastest lap overall). |
 | 21 | `from exploded` | Take the rows from the CTE defined above. |
 
-## 10. Staging model: stg_drivers.sql
+## 11. Staging model: stg_drivers.sql
 
 **File:** `dbt/models/staging/stg_drivers.sql`
 
@@ -505,7 +693,7 @@ One row per driver. The same driver appears in many races, so we unpack the resu
 | 14 | `from exploded` | From the CTE. |
 | 15 | `group by r.Driver.driverId` | Collapses roughly 170 rows per regular driver into 1. This is why driver_id can pass a unique test. |
 
-## 11. Staging model: stg_constructors.sql
+## 12. Staging model: stg_constructors.sql
 
 **File:** `dbt/models/staging/stg_constructors.sql`
 
@@ -538,7 +726,7 @@ One row per constructor (team). Same pattern as stg_drivers.
 | 10 | `from exploded` | From the CTE. |
 | 11 | `group by r.Constructor.constructorId` | One row per team. |
 
-## 12. Data tests: schema.yml
+## 13. Data tests: schema.yml
 
 **File:** `dbt/models/staging/schema.yml`
 
@@ -636,7 +824,7 @@ Documents the models and attaches automated data-quality tests to their columns.
 | 44 | `to: ref('stg_constructors')` | Parent model. |
 | 45 | `field: constructor_id` | Parent column. |
 
-## 13. Dimension: dim_driver.sql
+## 14. Dimension: dim_driver.sql
 
 **File:** `dbt/models/marts/dim_driver.sql`
 
@@ -666,7 +854,7 @@ MARTS layer. A dimension describes a 'thing' (here a driver) with one row per th
 | 8 | `date_of_birth` | Date of birth (lets us calculate age at any race later). |
 | 9 | `from {{ ref('stg_drivers') }}` | ref() points at another dbt model, so dbt builds stg_drivers first. Listing columns explicitly (instead of select *) means the mart only exposes columns we chose on purpose. |
 
-## 14. Dimension: dim_constructor.sql
+## 15. Dimension: dim_constructor.sql
 
 **File:** `dbt/models/marts/dim_constructor.sql`
 
@@ -688,7 +876,7 @@ One row per team (constructor). Same pattern as dim_driver.
 | 4 | `nationality` | Team nationality. |
 | 5 | `from {{ ref('stg_constructors') }}` | Built on the staging model. |
 
-## 15. Dimension: dim_race.sql
+## 16. Dimension: dim_race.sql
 
 **File:** `dbt/models/marts/dim_race.sql`
 
@@ -714,7 +902,7 @@ One row per race. It describes the event (when and which Grand Prix); the circui
 | 6 | `race_date` | Date of the race. |
 | 7 | `from {{ ref('stg_races') }}` | Built on the staging model. |
 
-## 16. Dimension: dim_circuit.sql
+## 17. Dimension: dim_circuit.sql
 
 **File:** `dbt/models/marts/dim_circuit.sql`
 
@@ -740,7 +928,7 @@ One row per circuit. stg_races has one row per RACE, so the same circuit appears
 | 6 | `from {{ ref('stg_races') }}` | Built on stg_races, which holds the circuit columns. |
 | 7 | `group by circuit_id` | Collapses many races per circuit into one row per circuit. |
 
-## 17. Fact: fct_race_results.sql
+## 18. Fact: fct_race_results.sql
 
 **File:** `dbt/models/marts/fct_race_results.sql`
 
@@ -818,7 +1006,7 @@ The central table of the star schema. Grain: one row per driver per race. It car
 | 33 | `from results as res` | Main table, given the short alias res. |
 | 34 | `inner join races on res.race_id = races.race_id` | Adds the circuit_id by matching rows on race_id. An inner join keeps only rows that match on both sides. |
 
-## 18. Mart tests and descriptions: marts/schema.yml
+## 19. Mart tests and descriptions: marts/schema.yml
 
 **File:** `dbt/models/marts/schema.yml`
 
@@ -1067,7 +1255,7 @@ Same file type as the staging schema.yml, with two upgrades. Tests now prove the
 | 120 | `- name: is_dnf` | The column is_dnf. |
 | 121 | `description: True when the driver did not finish. Lapped finishers are not counted as DNF.` | Plain-English meaning of the column. |
 
-## 19. Singular test: assert_one_winner_per_race.sql
+## 20. Singular test: assert_one_winner_per_race.sql
 
 **File:** `dbt/tests/assert_one_winner_per_race.sql`
 
@@ -1091,7 +1279,7 @@ A singular test is a SQL file in the tests folder. It passes when the query retu
 | 5 | `group by race_id` | One result row per race. |
 | 6 | `having sum(case when is_win then 1 else 0 end) <> 1` | HAVING filters AFTER grouping (WHERE filters before). Keep only races where the winner count is not 1. If any row comes back, the test fails and shows you which race. |
 
-## 20. Terminal commands you have used
+## 21. Terminal commands you have used
 
 | Command | What it does |
 |---|---|
@@ -1114,9 +1302,10 @@ A singular test is a SQL file in the tests folder. It passes when the query retu
 | `dbt test --profiles-dir .` | Runs every data test and reports PASS or FAIL. |
 | `dbt run --select marts --profiles-dir .` | Builds only the models in the marts folder. --select lets you build part of the project. |
 | `unzip -o file.zip` | Unpacks a zip file into the current folder. -o overwrites existing files without asking. |
+| `caffeinate -i python script.py` | Keeps your Mac awake while a long script runs. Without it, the Mac may sleep and the download stalls. |
 | `python -c "..."` | Runs a one-line Python command without making a file. Handy for quick checks. |
 
-## 21. Reusable patterns: doing the next one on your own
+## 22. Reusable patterns: doing the next one on your own
 
 ### A. Add a new API extractor
 
@@ -1161,7 +1350,7 @@ A singular test is a SQL file in the tests folder. It passes when the query retu
 4. Read the first red error lines, not the last ones.
 5. Make it smaller: run on one season, or one model with dbt run --select stg_results.
 
-## 22. Problems you hit and what they taught
+## 23. Problems you hit and what they taught
 
 | What you saw | Why it happened | Fix |
 |---|---|---|
@@ -1176,13 +1365,14 @@ A singular test is a SQL file in the tests folder. It passes when the query retu
 | dbt deprecation warning on relationships tests | Newer dbt wants test settings nested under arguments. | Add the arguments: level (done in schema.yml above). |
 | dbt/.user.yml was committed | dbt writes a local anonymous-id file. | Add it to .gitignore and run git rm --cached dbt/.user.yml. |
 
-## 23. Data model
+## 24. Data model
 
 The star schema design is in [data-model.md](data-model.md).
 
 ![Star schema](data-model.png)
 
-## 24. Change log
+## 25. Change log
 
+- **5 Dec 2026:** Version 3. Adds ingestion/jolpica_extra.py (qualifying, sprints, pit stops, standings) and rewrites the loader to load six raw tables in a loop. Staging models for the new tables come next.
 - **5 Dec 2026:** Version 2. Adds the marts layer: dim_driver, dim_constructor, dim_race, dim_circuit and fct_race_results, with descriptions and 19 new tests (34 in total), plus a singular test.
 - **4 Dec 2026:** Version 1. Documents the extractor, the raw loader, the dbt project and the four staging models (15 tests passing). Adds the star schema design (data-model.md).

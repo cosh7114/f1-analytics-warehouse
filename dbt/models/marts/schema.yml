@@ -1,0 +1,121 @@
+version: 2
+
+models:
+  - name: dim_driver
+    description: One row per driver. Describes who the driver is.
+    columns:
+      - name: driver_id
+        description: Unique driver identifier from the Jolpica API, for example max_verstappen.
+        tests: [unique, not_null]
+      - name: driver_code
+        description: Three-letter timing code, for example VER.
+      - name: full_name
+        description: Driver first and last name.
+      - name: given_name
+        description: First name.
+      - name: family_name
+        description: Last name.
+      - name: nationality
+        description: Nationality as reported by the API, for example Dutch.
+      - name: date_of_birth
+        description: Date of birth.
+
+  - name: dim_constructor
+    description: One row per team (constructor).
+    columns:
+      - name: constructor_id
+        description: Unique team identifier, for example red_bull.
+        tests: [unique, not_null]
+      - name: constructor_name
+        description: Team name, for example Red Bull.
+      - name: nationality
+        description: Nationality of the team.
+
+  - name: dim_race
+    description: One row per race (Grand Prix) in the seasons loaded so far.
+    columns:
+      - name: race_id
+        description: Unique race key built as season times 100 plus round, so 202401 is round 1 of 2024.
+        tests: [unique, not_null]
+      - name: season
+        description: Championship year.
+      - name: round
+        description: Round number within the season, where 1 is the first race.
+      - name: race_name
+        description: Name of the Grand Prix.
+      - name: race_date
+        description: Date the race was held.
+
+  - name: dim_circuit
+    description: One row per circuit. Describes where races are held.
+    columns:
+      - name: circuit_id
+        description: Unique circuit identifier, for example monza.
+        tests: [unique, not_null]
+      - name: circuit_name
+        description: Circuit name.
+      - name: locality
+        description: Town or city where the circuit is located.
+      - name: country
+        description: Country where the circuit is located.
+
+  - name: fct_race_results
+    description: One row per driver per race. The main fact table for results, points and finishing outcomes.
+    columns:
+      - name: result_id
+        description: Unique key for the row, made of race_id and driver_id joined with a dash.
+        tests: [unique, not_null]
+      - name: race_id
+        description: Which race. Joins to dim_race.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_race')
+                field: race_id
+      - name: driver_id
+        description: Which driver. Joins to dim_driver.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_driver')
+                field: driver_id
+      - name: constructor_id
+        description: Which team the driver raced for. Joins to dim_constructor.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_constructor')
+                field: constructor_id
+      - name: circuit_id
+        description: Which circuit the race was held at. Joins to dim_circuit.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_circuit')
+                field: circuit_id
+      - name: grid_position
+        description: Starting position. 0 means the driver started from the pit lane.
+      - name: finish_position
+        description: Classified finishing position as given by the API.
+      - name: points
+        description: Championship points scored in the race.
+      - name: laps_completed
+        description: Number of laps the driver completed.
+      - name: race_time_ms
+        description: Total race time in milliseconds. Only available for drivers on the lead lap.
+      - name: fastest_lap_rank
+        description: Rank of the driver fastest lap in this race, where 1 is the quickest.
+      - name: positions_gained
+        description: Starting position minus finishing position. Positive means places gained. Empty for pit lane starts.
+      - name: is_win
+        description: True when the driver won the race.
+      - name: is_podium
+        description: True when the driver finished in the top three.
+      - name: is_points_finish
+        description: True when the driver scored points.
+      - name: is_dnf
+        description: True when the driver did not finish. Lapped finishers are not counted as DNF.

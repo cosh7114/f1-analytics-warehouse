@@ -119,3 +119,175 @@ models:
         description: True when the driver scored points.
       - name: is_dnf
         description: True when the driver did not finish. Lapped finishers are not counted as DNF.
+
+  - name: fct_qualifying
+    description: One row per driver per qualifying session. Grid position and Q1, Q2 and Q3 times.
+    columns:
+      - name: qualifying_id
+        description: Unique key for the row, made of race_id and driver_id joined with a dash.
+        tests: [unique, not_null]
+      - name: race_id
+        description: Which race weekend. Joins to dim_race.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_race')
+                field: race_id
+      - name: driver_id
+        description: Which driver. Joins to dim_driver.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_driver')
+                field: driver_id
+      - name: constructor_id
+        description: Which team the driver qualified for. Joins to dim_constructor.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_constructor')
+                field: constructor_id
+      - name: circuit_id
+        description: Which circuit. Joins to dim_circuit.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_circuit')
+                field: circuit_id
+      - name: qualifying_position
+        description: Grid position earned in qualifying, where 1 is pole position.
+      - name: q1_seconds
+        description: Best lap time in the first qualifying session, in seconds. Empty if no time was set.
+      - name: q2_seconds
+        description: Best lap time in the second qualifying session, in seconds. Empty if the driver was knocked out in Q1.
+      - name: q3_seconds
+        description: Best lap time in the third qualifying session, in seconds. Empty if the driver did not reach Q3.
+      - name: reached_q3
+        description: True when the driver set a time in Q3.
+      - name: gap_to_pole_seconds
+        description: Seconds between the driver Q3 time and the pole time. Empty for drivers who did not reach Q3.
+
+  - name: fct_pit_stops
+    description: One row per pit stop. Which driver and team stopped, on which lap, and how long it took in the pit lane.
+    columns:
+      - name: pit_stop_id
+        description: Unique key made of race_id, driver_id and stop number.
+        tests: [unique, not_null]
+      - name: race_id
+        description: Which race. Joins to dim_race.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_race')
+                field: race_id
+      - name: driver_id
+        description: Which driver. Joins to dim_driver.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_driver')
+                field: driver_id
+      - name: constructor_id
+        description: Which team the driver raced for in that race. Joins to dim_constructor.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_constructor')
+                field: constructor_id
+      - name: circuit_id
+        description: Which circuit. Joins to dim_circuit.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_circuit')
+                field: circuit_id
+      - name: stop_number
+        description: Which stop this was for the driver in the race, starting at 1.
+      - name: lap_number
+        description: The lap on which the stop happened.
+      - name: duration_seconds
+        description: Time spent in the pit lane for the stop, in seconds. Red-flag and penalty stops can be much longer than normal stops.
+      - name: local_time
+        description: Local clock time when the stop happened.
+
+  - name: fct_driver_standings
+    description: One row per driver per round. The drivers championship table after every race, for tracking the title fight through a season.
+    columns:
+      - name: standing_id
+        description: Unique key made of race_id and driver_id.
+        tests: [unique, not_null]
+      - name: race_id
+        description: The race after which the standings were taken. Joins to dim_race.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_race')
+                field: race_id
+      - name: driver_id
+        description: Which driver. Joins to dim_driver.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_driver')
+                field: driver_id
+      - name: season
+        description: Championship year.
+      - name: round
+        description: Round number after which the standings were taken.
+      - name: championship_position
+        description: The driver position in the championship after this round.
+      - name: points
+        description: Championship points after this round.
+      - name: wins
+        description: Number of race wins so far this season.
+      - name: points_scored_in_round
+        description: Points added since the previous round, including sprint points and any adjustments.
+      - name: is_championship_leader
+        description: True when the driver leads the championship after this round.
+
+  - name: fct_constructor_standings
+    description: One row per team per round. The constructors championship table after every race.
+    columns:
+      - name: standing_id
+        description: Unique key made of race_id and constructor_id.
+        tests: [unique, not_null]
+      - name: race_id
+        description: The race after which the standings were taken. Joins to dim_race.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_race')
+                field: race_id
+      - name: constructor_id
+        description: Which team. Joins to dim_constructor.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_constructor')
+                field: constructor_id
+      - name: season
+        description: Championship year.
+      - name: round
+        description: Round number after which the standings were taken.
+      - name: championship_position
+        description: The team position in the constructors championship after this round.
+      - name: points
+        description: Team points after this round.
+      - name: wins
+        description: Number of team wins so far this season.
+      - name: points_scored_in_round
+        description: Points the team added since the previous round.
+      - name: is_championship_leader
+        description: True when the team leads the constructors championship after this round.

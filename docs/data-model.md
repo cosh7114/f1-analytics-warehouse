@@ -16,6 +16,18 @@ erDiagram
     DIM_CONSTRUCTOR ||--o{ FCT_RACE_RESULTS : "constructor_id"
     DIM_RACE ||--o{ FCT_RACE_RESULTS : "race_id"
     DIM_CIRCUIT ||--o{ FCT_RACE_RESULTS : "circuit_id"
+    DIM_DRIVER ||--o{ FCT_QUALIFYING : "driver_id"
+    DIM_CONSTRUCTOR ||--o{ FCT_QUALIFYING : "constructor_id"
+    DIM_RACE ||--o{ FCT_QUALIFYING : "race_id"
+    DIM_CIRCUIT ||--o{ FCT_QUALIFYING : "circuit_id"
+    DIM_DRIVER ||--o{ FCT_PIT_STOPS : "driver_id"
+    DIM_CONSTRUCTOR ||--o{ FCT_PIT_STOPS : "constructor_id"
+    DIM_RACE ||--o{ FCT_PIT_STOPS : "race_id"
+    DIM_CIRCUIT ||--o{ FCT_PIT_STOPS : "circuit_id"
+    DIM_DRIVER ||--o{ FCT_DRIVER_STANDINGS : "driver_id"
+    DIM_RACE ||--o{ FCT_DRIVER_STANDINGS : "race_id"
+    DIM_CONSTRUCTOR ||--o{ FCT_CONSTRUCTOR_STANDINGS : "constructor_id"
+    DIM_RACE ||--o{ FCT_CONSTRUCTOR_STANDINGS : "race_id"
 
     DIM_DRIVER {
         string driver_id PK
@@ -62,6 +74,35 @@ erDiagram
         boolean is_points_finish
         boolean is_dnf
     }
+    FCT_QUALIFYING {
+        string qualifying_id PK
+        int qualifying_position
+        double q1_seconds
+        double q2_seconds
+        double q3_seconds
+        boolean reached_q3
+        double gap_to_pole_seconds
+    }
+    FCT_PIT_STOPS {
+        string pit_stop_id PK
+        int stop_number
+        int lap_number
+        double duration_seconds
+    }
+    FCT_DRIVER_STANDINGS {
+        string standing_id PK
+        int championship_position
+        double points
+        int wins
+        double points_scored_in_round
+    }
+    FCT_CONSTRUCTOR_STANDINGS {
+        string standing_id PK
+        int championship_position
+        double points
+        int wins
+        double points_scored_in_round
+    }
 ```
 
 ## Dimensions
@@ -92,12 +133,34 @@ erDiagram
 | `is_points_finish (derived)` | points > 0 |
 | `is_dnf (derived)` | Did not finish: finish_status is not 'Finished' and does not start with '+' (lapped cars are classified finishers) |
 
+## Other built facts
+
+| Table | Grain | Key | Main columns |
+|---|---|---|---|
+| `fct_qualifying` | One row per driver per qualifying session | `qualifying_id` | qualifying_position, q1_seconds, q2_seconds, q3_seconds, reached_q3, gap_to_pole_seconds |
+| `fct_pit_stops` | One row per pit stop | `pit_stop_id` | stop_number, lap_number, duration_seconds, local_time |
+| `fct_driver_standings` | One row per driver per round | `standing_id` | season, round, championship_position, points, wins, points_scored_in_round, is_championship_leader |
+| `fct_constructor_standings` | One row per team per round | `standing_id` | season, round, championship_position, points, wins, points_scored_in_round, is_championship_leader |
+
+## Bus matrix
+
+Which fact uses which dimension. Facts that share dimensions can be compared and combined.
+
+| Fact | dim_driver | dim_constructor | dim_race | dim_circuit |
+|---|---|---|---|---|
+| `fct_race_results` | Yes | Yes | Yes | Yes |
+| `fct_qualifying` | Yes | Yes | Yes | Yes |
+| `fct_pit_stops` | Yes | Yes | Yes | Yes |
+| `fct_driver_standings` | Yes | - | Yes | - |
+| `fct_constructor_standings` | - | Yes | Yes | - |
+
 ## Planned facts
 
 | Table | Grain | Columns |
 |---|---|---|
-| `fct_pit_stops` | One row per pit stop | race_id, driver_id, stop_number, lap, duration_seconds |
-| `fct_lap_times` | One row per driver per lap | race_id, driver_id, lap, position, lap_time_ms |
+| `fct_laps` | One row per driver per lap | race_id, driver_id, lap, position, lap_time_seconds |
+| `fct_stints` | One row per tyre stint | race_id, driver_id, stint_number, compound, tyre_age_at_start |
+| `fct_weather` | One row per weather reading | race_id, timestamp, air_temp, track_temp, rain |
 
 ## Design decisions
 

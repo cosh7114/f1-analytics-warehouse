@@ -5,3 +5,8 @@ sources:
     schema: raw
     tables:
       - name: race_results
+      - name: qualifying
+      - name: sprint
+      - name: pit_stops
+      - name: driver_standings
+      - name: constructor_standings

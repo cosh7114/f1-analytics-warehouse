@@ -42,7 +42,7 @@ There are three free sources. Together they cover almost everything you listed.
 | Phase | Add | Source | New marts |
 |---|---|---|---|
 | 1 (done / now) | Race results | Jolpica | `dim_driver`, `dim_constructor`, `dim_race`, `dim_circuit`, `fct_race_results` |
-| 2 | Qualifying, sprints, standings, pit stops, race status | Jolpica | `fct_qualifying`, `fct_sprint_results`, `fct_driver_standings`, `fct_constructor_standings`, `fct_pit_stops` |
+| 2 (done) | Qualifying, sprints, standings, pit stops | Jolpica | `fct_qualifying`, `fct_driver_standings`, `fct_constructor_standings`, `fct_pit_stops` |
 | 3 | Laps, tyre compound and age, weather, track status | FastF1 (2018+) | `fct_laps`, `fct_stints`, `fct_weather`, `fct_race_control_events` |
 | 4 | Positions, intervals, overtakes (2023+) | OpenF1 | `fct_position_by_lap`, `fct_overtakes` |
 | 5 | Sampled telemetry | FastF1 or OpenF1 | `fct_telemetry_sample` (fastest laps only) |

@@ -554,6 +554,11 @@ Tells dbt about tables that exist already (loaded by our Python script) and that
   5      schema: raw
   6      tables:
   7        - name: race_results
+  8        - name: qualifying
+  9        - name: sprint
+ 10        - name: pit_stops
+ 11        - name: driver_standings
+ 12        - name: constructor_standings
 ```
 
 | Line | Code | What it does |
@@ -564,6 +569,11 @@ Tells dbt about tables that exist already (loaded by our Python script) and that
 | 5 | `schema: raw` | The real schema in DuckDB where those tables live. |
 | 6 | `tables:` | The tables in that schema. |
 | 7 | `- name: race_results` | The table raw.race_results created by load_to_duckdb.py. |
+| 8 | `- name: qualifying` | Qualifying results, loaded from data/raw/qualifying. |
+| 9 | `- name: sprint` | Sprint race results. |
+| 10 | `- name: pit_stops` | Pit stops. |
+| 11 | `- name: driver_standings` | Drivers' championship after each round. |
+| 12 | `- name: constructor_standings` | Teams' championship after each round. |
 
 ## 9. Staging model: stg_races.sql
 
@@ -1134,6 +1144,178 @@ Same file type as the staging schema.yml, with two upgrades. Tests now prove the
 119          description: True when the driver scored points.
 120        - name: is_dnf
 121          description: True when the driver did not finish. Lapped finishers are not counted as DNF.
+122  
+123    - name: fct_qualifying
+124      description: One row per driver per qualifying session. Grid position and Q1, Q2 and Q3 times.
+125      columns:
+126        - name: qualifying_id
+127          description: Unique key for the row, made of race_id and driver_id joined with a dash.
+128          tests: [unique, not_null]
+129        - name: race_id
+130          description: Which race weekend. Joins to dim_race.
+131          tests:
+132            - not_null
+133            - relationships:
+134                arguments:
+135                  to: ref('dim_race')
+136                  field: race_id
+137        - name: driver_id
+138          description: Which driver. Joins to dim_driver.
+139          tests:
+140            - not_null
+141            - relationships:
+142                arguments:
+143                  to: ref('dim_driver')
+144                  field: driver_id
+145        - name: constructor_id
+146          description: Which team the driver qualified for. Joins to dim_constructor.
+147          tests:
+148            - not_null
+149            - relationships:
+150                arguments:
+151                  to: ref('dim_constructor')
+152                  field: constructor_id
+153        - name: circuit_id
+154          description: Which circuit. Joins to dim_circuit.
+155          tests:
+156            - not_null
+157            - relationships:
+158                arguments:
+159                  to: ref('dim_circuit')
+160                  field: circuit_id
+161        - name: qualifying_position
+162          description: Grid position earned in qualifying, where 1 is pole position.
+163        - name: q1_seconds
+164          description: Best lap time in the first qualifying session, in seconds. Empty if no time was set.
+165        - name: q2_seconds
+166          description: Best lap time in the second qualifying session, in seconds. Empty if the driver was knocked out in Q1.
+167        - name: q3_seconds
+168          description: Best lap time in the third qualifying session, in seconds. Empty if the driver did not reach Q3.
+169        - name: reached_q3
+170          description: True when the driver set a time in Q3.
+171        - name: gap_to_pole_seconds
+172          description: Seconds between the driver Q3 time and the pole time. Empty for drivers who did not reach Q3.
+173  
+174    - name: fct_pit_stops
+175      description: One row per pit stop. Which driver and team stopped, on which lap, and how long it took in the pit lane.
+176      columns:
+177        - name: pit_stop_id
+178          description: Unique key made of race_id, driver_id and stop number.
+179          tests: [unique, not_null]
+180        - name: race_id
+181          description: Which race. Joins to dim_race.
+182          tests:
+183            - not_null
+184            - relationships:
+185                arguments:
+186                  to: ref('dim_race')
+187                  field: race_id
+188        - name: driver_id
+189          description: Which driver. Joins to dim_driver.
+190          tests:
+191            - not_null
+192            - relationships:
+193                arguments:
+194                  to: ref('dim_driver')
+195                  field: driver_id
+196        - name: constructor_id
+197          description: Which team the driver raced for in that race. Joins to dim_constructor.
+198          tests:
+199            - not_null
+200            - relationships:
+201                arguments:
+202                  to: ref('dim_constructor')
+203                  field: constructor_id
+204        - name: circuit_id
+205          description: Which circuit. Joins to dim_circuit.
+206          tests:
+207            - not_null
+208            - relationships:
+209                arguments:
+210                  to: ref('dim_circuit')
+211                  field: circuit_id
+212        - name: stop_number
+213          description: Which stop this was for the driver in the race, starting at 1.
+214        - name: lap_number
+215          description: The lap on which the stop happened.
+216        - name: duration_seconds
+217          description: Time spent in the pit lane for the stop, in seconds. Red-flag and penalty stops can be much longer than normal stops.
+218        - name: local_time
+219          description: Local clock time when the stop happened.
+220  
+221    - name: fct_driver_standings
+222      description: One row per driver per round. The drivers championship table after every race, for tracking the title fight through a season.
+223      columns:
+224        - name: standing_id
+225          description: Unique key made of race_id and driver_id.
+226          tests: [unique, not_null]
+227        - name: race_id
+228          description: The race after which the standings were taken. Joins to dim_race.
+229          tests:
+230            - not_null
+231            - relationships:
+232                arguments:
+233                  to: ref('dim_race')
+234                  field: race_id
+235        - name: driver_id
+236          description: Which driver. Joins to dim_driver.
+237          tests:
+238            - not_null
+239            - relationships:
+240                arguments:
+241                  to: ref('dim_driver')
+242                  field: driver_id
+243        - name: season
+244          description: Championship year.
+245        - name: round
+246          description: Round number after which the standings were taken.
+247        - name: championship_position
+248          description: The driver position in the championship after this round.
+249        - name: points
+250          description: Championship points after this round.
+251        - name: wins
+252          description: Number of race wins so far this season.
+253        - name: points_scored_in_round
+254          description: Points added since the previous round, including sprint points and any adjustments.
+255        - name: is_championship_leader
+256          description: True when the driver leads the championship after this round.
+257  
+258    - name: fct_constructor_standings
+259      description: One row per team per round. The constructors championship table after every race.
+260      columns:
+261        - name: standing_id
+262          description: Unique key made of race_id and constructor_id.
+263          tests: [unique, not_null]
+264        - name: race_id
+265          description: The race after which the standings were taken. Joins to dim_race.
+266          tests:
+267            - not_null
+268            - relationships:
+269                arguments:
+270                  to: ref('dim_race')
+271                  field: race_id
+272        - name: constructor_id
+273          description: Which team. Joins to dim_constructor.
+274          tests:
+275            - not_null
+276            - relationships:
+277                arguments:
+278                  to: ref('dim_constructor')
+279                  field: constructor_id
+280        - name: season
+281          description: Championship year.
+282        - name: round
+283          description: Round number after which the standings were taken.
+284        - name: championship_position
+285          description: The team position in the constructors championship after this round.
+286        - name: points
+287          description: Team points after this round.
+288        - name: wins
+289          description: Number of team wins so far this season.
+290        - name: points_scored_in_round
+291          description: Points the team added since the previous round.
+292        - name: is_championship_leader
+293          description: True when the team leads the constructors championship after this round.
 ```
 
 | Line | Code | What it does |
@@ -1254,6 +1436,174 @@ Same file type as the staging schema.yml, with two upgrades. Tests now prove the
 | 119 | `description: True when the driver scored points.` | Plain-English meaning of the column. |
 | 120 | `- name: is_dnf` | The column is_dnf. |
 | 121 | `description: True when the driver did not finish. Lapped finishers are not counted as DNF.` | Plain-English meaning of the column. |
+| 123 | `- name: fct_qualifying` | A model to document and test. |
+| 124 | `description: One row per driver per qualifying session. Grid position and Q1, Q2 and Q3 times.` | Plain-English summary of the whole table. |
+| 125 | `columns:` | Its columns. |
+| 126 | `- name: qualifying_id` | The column qualifying_id. |
+| 127 | `description: Unique key for the row, made of race_id and driver_id joined with a dash.` | Plain-English meaning of the column. |
+| 128 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 129 | `- name: race_id` | The column race_id. |
+| 130 | `description: Which race weekend. Joins to dim_race.` | Plain-English meaning of the column. |
+| 131 | `tests:` | A list of tests. |
+| 132 | `- not_null` | Every row must have a value. |
+| 133 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 134 | `arguments:` | The test's settings. |
+| 135 | `to: ref('dim_race')` | The dimension table to check against. |
+| 136 | `field: race_id` | The matching column in the dimension. |
+| 137 | `- name: driver_id` | The column driver_id. |
+| 138 | `description: Which driver. Joins to dim_driver.` | Plain-English meaning of the column. |
+| 139 | `tests:` | A list of tests. |
+| 140 | `- not_null` | Every row must have a value. |
+| 141 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 142 | `arguments:` | The test's settings. |
+| 143 | `to: ref('dim_driver')` | The dimension table to check against. |
+| 144 | `field: driver_id` | The matching column in the dimension. |
+| 145 | `- name: constructor_id` | The column constructor_id. |
+| 146 | `description: Which team the driver qualified for. Joins to dim_constructor.` | Plain-English meaning of the column. |
+| 147 | `tests:` | A list of tests. |
+| 148 | `- not_null` | Every row must have a value. |
+| 149 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 150 | `arguments:` | The test's settings. |
+| 151 | `to: ref('dim_constructor')` | The dimension table to check against. |
+| 152 | `field: constructor_id` | The matching column in the dimension. |
+| 153 | `- name: circuit_id` | The column circuit_id. |
+| 154 | `description: Which circuit. Joins to dim_circuit.` | Plain-English meaning of the column. |
+| 155 | `tests:` | A list of tests. |
+| 156 | `- not_null` | Every row must have a value. |
+| 157 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 158 | `arguments:` | The test's settings. |
+| 159 | `to: ref('dim_circuit')` | The dimension table to check against. |
+| 160 | `field: circuit_id` | The matching column in the dimension. |
+| 161 | `- name: qualifying_position` | The column qualifying_position. |
+| 162 | `description: Grid position earned in qualifying, where 1 is pole position.` | Plain-English meaning of the column. |
+| 163 | `- name: q1_seconds` | The column q1_seconds. |
+| 164 | `description: Best lap time in the first qualifying session, in seconds. Empty if no time was set.` | Plain-English meaning of the column. |
+| 165 | `- name: q2_seconds` | The column q2_seconds. |
+| 166 | `description: Best lap time in the second qualifying session, in seconds. Empty if the driver was knocked out in Q1.` | Plain-English meaning of the column. |
+| 167 | `- name: q3_seconds` | The column q3_seconds. |
+| 168 | `description: Best lap time in the third qualifying session, in seconds. Empty if the driver did not reach Q3.` | Plain-English meaning of the column. |
+| 169 | `- name: reached_q3` | The column reached_q3. |
+| 170 | `description: True when the driver set a time in Q3.` | Plain-English meaning of the column. |
+| 171 | `- name: gap_to_pole_seconds` | The column gap_to_pole_seconds. |
+| 172 | `description: Seconds between the driver Q3 time and the pole time. Empty for drivers who did not reach Q3.` | Plain-English meaning of the column. |
+| 174 | `- name: fct_pit_stops` | A model to document and test. |
+| 175 | `description: One row per pit stop. Which driver and team stopped, on which lap, and how long it took in the pit lane.` | Plain-English summary of the whole table. |
+| 176 | `columns:` | Its columns. |
+| 177 | `- name: pit_stop_id` | The column pit_stop_id. |
+| 178 | `description: Unique key made of race_id, driver_id and stop number.` | Plain-English meaning of the column. |
+| 179 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 180 | `- name: race_id` | The column race_id. |
+| 181 | `description: Which race. Joins to dim_race.` | Plain-English meaning of the column. |
+| 182 | `tests:` | A list of tests. |
+| 183 | `- not_null` | Every row must have a value. |
+| 184 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 185 | `arguments:` | The test's settings. |
+| 186 | `to: ref('dim_race')` | The dimension table to check against. |
+| 187 | `field: race_id` | The matching column in the dimension. |
+| 188 | `- name: driver_id` | The column driver_id. |
+| 189 | `description: Which driver. Joins to dim_driver.` | Plain-English meaning of the column. |
+| 190 | `tests:` | A list of tests. |
+| 191 | `- not_null` | Every row must have a value. |
+| 192 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 193 | `arguments:` | The test's settings. |
+| 194 | `to: ref('dim_driver')` | The dimension table to check against. |
+| 195 | `field: driver_id` | The matching column in the dimension. |
+| 196 | `- name: constructor_id` | The column constructor_id. |
+| 197 | `description: Which team the driver raced for in that race. Joins to dim_constructor.` | Plain-English meaning of the column. |
+| 198 | `tests:` | A list of tests. |
+| 199 | `- not_null` | Every row must have a value. |
+| 200 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 201 | `arguments:` | The test's settings. |
+| 202 | `to: ref('dim_constructor')` | The dimension table to check against. |
+| 203 | `field: constructor_id` | The matching column in the dimension. |
+| 204 | `- name: circuit_id` | The column circuit_id. |
+| 205 | `description: Which circuit. Joins to dim_circuit.` | Plain-English meaning of the column. |
+| 206 | `tests:` | A list of tests. |
+| 207 | `- not_null` | Every row must have a value. |
+| 208 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 209 | `arguments:` | The test's settings. |
+| 210 | `to: ref('dim_circuit')` | The dimension table to check against. |
+| 211 | `field: circuit_id` | The matching column in the dimension. |
+| 212 | `- name: stop_number` | The column stop_number. |
+| 213 | `description: Which stop this was for the driver in the race, starting at 1.` | Plain-English meaning of the column. |
+| 214 | `- name: lap_number` | The column lap_number. |
+| 215 | `description: The lap on which the stop happened.` | Plain-English meaning of the column. |
+| 216 | `- name: duration_seconds` | The column duration_seconds. |
+| 217 | `description: Time spent in the pit lane for the stop, in seconds. Red-flag and penalty stops can be much longer than normal stops.` | Plain-English meaning of the column. |
+| 218 | `- name: local_time` | The column local_time. |
+| 219 | `description: Local clock time when the stop happened.` | Plain-English meaning of the column. |
+| 221 | `- name: fct_driver_standings` | A model to document and test. |
+| 222 | `description: One row per driver per round. The drivers championship table after every race, for tracking the title fight through a season.` | Plain-English summary of the whole table. |
+| 223 | `columns:` | Its columns. |
+| 224 | `- name: standing_id` | The column standing_id. |
+| 225 | `description: Unique key made of race_id and driver_id.` | Plain-English meaning of the column. |
+| 226 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 227 | `- name: race_id` | The column race_id. |
+| 228 | `description: The race after which the standings were taken. Joins to dim_race.` | Plain-English meaning of the column. |
+| 229 | `tests:` | A list of tests. |
+| 230 | `- not_null` | Every row must have a value. |
+| 231 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 232 | `arguments:` | The test's settings. |
+| 233 | `to: ref('dim_race')` | The dimension table to check against. |
+| 234 | `field: race_id` | The matching column in the dimension. |
+| 235 | `- name: driver_id` | The column driver_id. |
+| 236 | `description: Which driver. Joins to dim_driver.` | Plain-English meaning of the column. |
+| 237 | `tests:` | A list of tests. |
+| 238 | `- not_null` | Every row must have a value. |
+| 239 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 240 | `arguments:` | The test's settings. |
+| 241 | `to: ref('dim_driver')` | The dimension table to check against. |
+| 242 | `field: driver_id` | The matching column in the dimension. |
+| 243 | `- name: season` | The column season. |
+| 244 | `description: Championship year.` | Plain-English meaning of the column. |
+| 245 | `- name: round` | The column round. |
+| 246 | `description: Round number after which the standings were taken.` | Plain-English meaning of the column. |
+| 247 | `- name: championship_position` | The column championship_position. |
+| 248 | `description: The driver position in the championship after this round.` | Plain-English meaning of the column. |
+| 249 | `- name: points` | The column points. |
+| 250 | `description: Championship points after this round.` | Plain-English meaning of the column. |
+| 251 | `- name: wins` | The column wins. |
+| 252 | `description: Number of race wins so far this season.` | Plain-English meaning of the column. |
+| 253 | `- name: points_scored_in_round` | The column points_scored_in_round. |
+| 254 | `description: Points added since the previous round, including sprint points and any adjustments.` | Plain-English meaning of the column. |
+| 255 | `- name: is_championship_leader` | The column is_championship_leader. |
+| 256 | `description: True when the driver leads the championship after this round.` | Plain-English meaning of the column. |
+| 258 | `- name: fct_constructor_standings` | A model to document and test. |
+| 259 | `description: One row per team per round. The constructors championship table after every race.` | Plain-English summary of the whole table. |
+| 260 | `columns:` | Its columns. |
+| 261 | `- name: standing_id` | The column standing_id. |
+| 262 | `description: Unique key made of race_id and constructor_id.` | Plain-English meaning of the column. |
+| 263 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 264 | `- name: race_id` | The column race_id. |
+| 265 | `description: The race after which the standings were taken. Joins to dim_race.` | Plain-English meaning of the column. |
+| 266 | `tests:` | A list of tests. |
+| 267 | `- not_null` | Every row must have a value. |
+| 268 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 269 | `arguments:` | The test's settings. |
+| 270 | `to: ref('dim_race')` | The dimension table to check against. |
+| 271 | `field: race_id` | The matching column in the dimension. |
+| 272 | `- name: constructor_id` | The column constructor_id. |
+| 273 | `description: Which team. Joins to dim_constructor.` | Plain-English meaning of the column. |
+| 274 | `tests:` | A list of tests. |
+| 275 | `- not_null` | Every row must have a value. |
+| 276 | `- relationships:` | Referential integrity: every value must exist in the dimension table (no orphans). |
+| 277 | `arguments:` | The test's settings. |
+| 278 | `to: ref('dim_constructor')` | The dimension table to check against. |
+| 279 | `field: constructor_id` | The matching column in the dimension. |
+| 280 | `- name: season` | The column season. |
+| 281 | `description: Championship year.` | Plain-English meaning of the column. |
+| 282 | `- name: round` | The column round. |
+| 283 | `description: Round number after which the standings were taken.` | Plain-English meaning of the column. |
+| 284 | `- name: championship_position` | The column championship_position. |
+| 285 | `description: The team position in the constructors championship after this round.` | Plain-English meaning of the column. |
+| 286 | `- name: points` | The column points. |
+| 287 | `description: Team points after this round.` | Plain-English meaning of the column. |
+| 288 | `- name: wins` | The column wins. |
+| 289 | `description: Number of team wins so far this season.` | Plain-English meaning of the column. |
+| 290 | `- name: points_scored_in_round` | The column points_scored_in_round. |
+| 291 | `description: Points the team added since the previous round.` | Plain-English meaning of the column. |
+| 292 | `- name: is_championship_leader` | The column is_championship_leader. |
+| 293 | `description: True when the team leads the constructors championship after this round.` | Plain-English meaning of the column. |
 
 ## 20. Singular test: assert_one_winner_per_race.sql
 
@@ -1279,7 +1629,732 @@ A singular test is a SQL file in the tests folder. It passes when the query retu
 | 5 | `group by race_id` | One result row per race. |
 | 6 | `having sum(case when is_win then 1 else 0 end) <> 1` | HAVING filters AFTER grouping (WHERE filters before). Keep only races where the winner count is not 1. If any row comes back, the test fails and shows you which race. |
 
-## 21. Terminal commands you have used
+## 21. Macro: lap_time_to_seconds.sql
+
+**File:** `dbt/macros/lap_time_to_seconds.sql`
+
+A macro is a reusable piece of SQL, like a function. Lap times arrive as text such as 1:30.123 or 23.456 and we need numbers to compare, subtract and average. Writing the conversion once and calling it everywhere is the DRY rule: Do not Repeat Yourself.
+
+```sql
+  1  {% macro lap_time_to_seconds(column) -%}
+  2      case
+  3          when {{ column }} is null or {{ column }} = '' then null
+  4          when {{ column }} like '%:%' then
+  5              try_cast(split_part({{ column }}, ':', 1) as integer) * 60
+  6              + try_cast(split_part({{ column }}, ':', 2) as double)
+  7          else try_cast({{ column }} as double)
+  8      end
+  9  {%- endmacro %}
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `{% macro lap_time_to_seconds(column) -%}` | Defines a macro (a reusable Jinja function) named lap_time_to_seconds. It takes one input called column. We use it wherever a time is stored as text like 1:30.123. |
+| 2 | `case` | Starts a CASE expression, SQL's if / else-if chain. |
+| 3 | `when {{ column }} is null or {{ column }} = '' then null` | If the value is missing or an empty string, the answer is NULL (unknown). |
+| 4 | `when {{ column }} like '%:%' then` | If the text contains a colon it is in minutes:seconds form (like 1:30.123). % matches any text, so '%:%' means 'has a colon somewhere'. |
+| 5 | `try_cast(split_part({{ column }}, ':', 1) as integer) * 60` | Take the part before the colon (the minutes) with split_part, turn it into a number and multiply by 60. try_cast gives NULL instead of crashing on odd text. |
+| 6 | `+ try_cast(split_part({{ column }}, ':', 2) as double)` | Add the part after the colon (the seconds, with decimals). 1:30.123 becomes 60 + 30.123 = 90.123. |
+| 7 | `else try_cast({{ column }} as double)` | Otherwise the text has no colon (like 23.456, a pit stop), so it is already in seconds and just needs converting to a number. |
+| 8 | `end` | Ends the CASE expression. |
+| 9 | `{%- endmacro %}` | Ends the macro. Wherever you write {{ lap_time_to_seconds('some_column') }} dbt pastes this whole CASE in with the column filled in. |
+
+## 22. Staging model: stg_qualifying.sql
+
+**File:** `dbt/models/staging/stg_qualifying.sql`
+
+One row per driver per qualifying session. Same unnest pattern as stg_results, plus the macro to turn Q1, Q2 and Q3 times into seconds.
+
+```sql
+  1  with exploded as (
+  2      select
+  3          cast(season as integer) * 100 + cast("round" as integer) as race_id,
+  4          unnest(QualifyingResults) as r
+  5      from {{ source('raw', 'qualifying') }}
+  6  )
+  7  
+  8  select
+  9      race_id || '-' || r.Driver.driverId          as qualifying_id,
+ 10      race_id,
+ 11      r.Driver.driverId                            as driver_id,
+ 12      r.Constructor.constructorId                  as constructor_id,
+ 13      try_cast(r.position as integer)              as qualifying_position,
+ 14      nullif(r.Q1, '')                             as q1_time,
+ 15      nullif(r.Q2, '')                             as q2_time,
+ 16      nullif(r.Q3, '')                             as q3_time,
+ 17      {{ lap_time_to_seconds('r.Q1') }}            as q1_seconds,
+ 18      {{ lap_time_to_seconds('r.Q2') }}            as q2_seconds,
+ 19      {{ lap_time_to_seconds('r.Q3') }}            as q3_seconds
+ 20  from exploded
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with exploded as (` | Starts a CTE called exploded. |
+| 2 | `select` | Inside the CTE. |
+| 3 | `cast(season as integer) * 100 + cast("round" as integer) as race_id,` | The same race key as everywhere else: season times 100 plus round. |
+| 4 | `unnest(QualifyingResults) as r` | Unpacks the list of drivers so each driver gets their own row, stored as r (same trick as stg_results). |
+| 5 | `from {{ source('raw', 'qualifying') }}` | Reads the raw qualifying table declared in sources.yml. |
+| 6 | `)` | Ends the CTE. |
+| 8 | `select` | The main query. |
+| 9 | `race_id \|\| '-' \|\| r.Driver.driverId          as qualifying_id,` | A unique key: race plus driver, for example 202401-verstappen. |
+| 10 | `race_id,` | Which race. |
+| 11 | `r.Driver.driverId                            as driver_id,` | Which driver. |
+| 12 | `r.Constructor.constructorId                  as constructor_id,` | Which team. |
+| 13 | `try_cast(r.position as integer)              as qualifying_position,` | The grid position earned in qualifying, as a number. |
+| 14 | `nullif(r.Q1, '')                             as q1_time,` | The Q1 lap time as text. nullif turns an empty string into NULL. |
+| 15 | `nullif(r.Q2, '')                             as q2_time,` | The Q2 lap time as text (empty if the driver was knocked out in Q1). |
+| 16 | `nullif(r.Q3, '')                             as q3_time,` | The Q3 lap time as text (empty if the driver did not reach Q3). |
+| 17 | `{{ lap_time_to_seconds('r.Q1') }}            as q1_seconds,` | The Q1 time converted to seconds using our macro. Numbers can be compared and averaged; text cannot. |
+| 18 | `{{ lap_time_to_seconds('r.Q2') }}            as q2_seconds,` | The Q2 time in seconds. |
+| 19 | `{{ lap_time_to_seconds('r.Q3') }}            as q3_seconds` | The Q3 time in seconds. |
+| 20 | `from exploded` | Reads from the CTE. |
+
+## 23. Staging model: stg_sprint_results.sql
+
+**File:** `dbt/models/staging/stg_sprint_results.sql`
+
+One row per driver per sprint race (2021 onwards). It mirrors stg_results, which is why the pattern is worth learning properly.
+
+```sql
+  1  with exploded as (
+  2      select
+  3          cast(season as integer) * 100 + cast("round" as integer) as race_id,
+  4          unnest(SprintResults) as r
+  5      from {{ source('raw', 'sprint') }}
+  6  )
+  7  
+  8  select
+  9      race_id || '-' || r.Driver.driverId          as sprint_result_id,
+ 10      race_id,
+ 11      r.Driver.driverId                            as driver_id,
+ 12      r.Constructor.constructorId                  as constructor_id,
+ 13      try_cast(r.grid as integer)                  as grid_position,
+ 14      try_cast(r.position as integer)              as finish_position,
+ 15      r.positionText                               as position_text,
+ 16      try_cast(r.points as double)                 as points,
+ 17      try_cast(r.laps as integer)                  as laps_completed,
+ 18      r.status                                     as finish_status,
+ 19      try_cast(r.Time.millis as bigint)            as race_time_ms,
+ 20      try_cast(r.FastestLap.rank as integer)       as fastest_lap_rank
+ 21  from exploded
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with exploded as (` | Starts a CTE called exploded. |
+| 2 | `select` | Inside the CTE. |
+| 3 | `cast(season as integer) * 100 + cast("round" as integer) as race_id,` | The race key. |
+| 4 | `unnest(SprintResults) as r` | Unpacks the sprint results list into one row per driver. SprintResults is the inner list's name in this endpoint. |
+| 5 | `from {{ source('raw', 'sprint') }}` | Reads the raw sprint table. |
+| 6 | `)` | Ends the CTE. |
+| 8 | `select` | The main query. This model mirrors stg_results. |
+| 9 | `race_id \|\| '-' \|\| r.Driver.driverId          as sprint_result_id,` | Unique key for the sprint result. |
+| 10 | `race_id,` | Which race weekend. |
+| 11 | `r.Driver.driverId                            as driver_id,` | Which driver. |
+| 12 | `r.Constructor.constructorId                  as constructor_id,` | Which team. |
+| 13 | `try_cast(r.grid as integer)                  as grid_position,` | Sprint starting position. |
+| 14 | `try_cast(r.position as integer)              as finish_position,` | Sprint finishing position. |
+| 15 | `r.positionText                               as position_text,` | Kept as text (R for retired and so on). |
+| 16 | `try_cast(r.points as double)                 as points,` | Points scored in the sprint (fewer than in the main race). |
+| 17 | `try_cast(r.laps as integer)                  as laps_completed,` | Laps completed. |
+| 18 | `r.status                                     as finish_status,` | How the sprint ended. |
+| 19 | `try_cast(r.Time.millis as bigint)            as race_time_ms,` | Sprint race time in milliseconds. |
+| 20 | `try_cast(r.FastestLap.rank as integer)       as fastest_lap_rank` | Fastest-lap rank in the sprint. |
+| 21 | `from exploded` | Reads from the CTE. |
+
+## 24. Staging model: stg_pit_stops.sql
+
+**File:** `dbt/models/staging/stg_pit_stops.sql`
+
+One row per pit stop. Note one difference from the results models: each pit stop holds the driver as a plain driverId field, not a nested Driver object.
+
+```sql
+  1  with exploded as (
+  2      select
+  3          cast(season as integer) * 100 + cast("round" as integer) as race_id,
+  4          unnest(PitStops) as p
+  5      from {{ source('raw', 'pit_stops') }}
+  6  )
+  7  
+  8  select
+  9      race_id || '-' || p.driverId || '-' || p.stop as pit_stop_id,
+ 10      race_id,
+ 11      p.driverId                                    as driver_id,
+ 12      try_cast(p.stop as integer)                   as stop_number,
+ 13      try_cast(p.lap as integer)                    as lap_number,
+ 14      p."time"                                      as local_time,
+ 15      p.duration                                    as duration_text,
+ 16      {{ lap_time_to_seconds('p.duration') }}       as duration_seconds
+ 17  from exploded
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with exploded as (` | Starts a CTE called exploded. |
+| 2 | `select` | Inside the CTE. |
+| 3 | `cast(season as integer) * 100 + cast("round" as integer) as race_id,` | The race key. |
+| 4 | `unnest(PitStops) as p` | Unpacks the list of pit stops, one row per stop, stored as p. |
+| 5 | `from {{ source('raw', 'pit_stops') }}` | Reads the raw pit stops table. |
+| 6 | `)` | Ends the CTE. |
+| 8 | `select` | The main query. |
+| 9 | `race_id \|\| '-' \|\| p.driverId \|\| '-' \|\| p.stop as pit_stop_id,` | A unique key joining race, driver and stop number, for example 202401-verstappen-1. The \|\| joins text; p.stop is already text. |
+| 10 | `race_id,` | Which race. |
+| 11 | `p.driverId                                    as driver_id,` | Which driver. Note that pit stop fields have no Driver sub-object, so it is p.driverId. |
+| 12 | `try_cast(p.stop as integer)                   as stop_number,` | The stop number for that driver in the race (1 for the first stop). |
+| 13 | `try_cast(p.lap as integer)                    as lap_number,` | The lap the driver pitted on. |
+| 14 | `p."time"                                      as local_time,` | The local clock time of the stop. The name time is a SQL keyword, so it is wrapped in double quotes. |
+| 15 | `p.duration                                    as duration_text,` | The duration as the API sends it (text). |
+| 16 | `{{ lap_time_to_seconds('p.duration') }}       as duration_seconds` | The duration in seconds. Most stops are like 23.456, but a very long stop is written like 1:02.345, and our macro handles both. |
+| 17 | `from exploded` | Reads from the CTE. |
+
+## 25. Staging model: stg_driver_standings.sql
+
+**File:** `dbt/models/staging/stg_driver_standings.sql`
+
+One row per driver per round: the drivers' championship table after every race.
+
+```sql
+  1  with exploded as (
+  2      select
+  3          cast(season as integer) * 100 + cast("round" as integer) as race_id,
+  4          cast(season as integer)                                  as season,
+  5          cast("round" as integer)                                 as round,
+  6          unnest(DriverStandings) as s
+  7      from {{ source('raw', 'driver_standings') }}
+  8  )
+  9  
+ 10  select
+ 11      race_id || '-' || s.Driver.driverId          as standing_id,
+ 12      race_id,
+ 13      season,
+ 14      round,
+ 15      s.Driver.driverId                            as driver_id,
+ 16      try_cast(s.position as integer)              as championship_position,
+ 17      try_cast(s.points as double)                 as points,
+ 18      try_cast(s.wins as integer)                  as wins
+ 19  from exploded
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with exploded as (` | Starts a CTE called exploded. |
+| 2 | `select` | Inside the CTE. |
+| 3 | `cast(season as integer) * 100 + cast("round" as integer) as race_id,` | The race key. |
+| 4 | `cast(season as integer)                                  as season,` | The season as a number. We keep it because standings are analysed per season. |
+| 5 | `cast("round" as integer)                                 as round,` | The round as a number. |
+| 6 | `unnest(DriverStandings) as s` | Unpacks the standings list so each driver has a row, stored as s. Each raw row is the whole championship table after one round. |
+| 7 | `from {{ source('raw', 'driver_standings') }}` | Reads the raw driver standings table. |
+| 8 | `)` | Ends the CTE. |
+| 10 | `select` | The main query. |
+| 11 | `race_id \|\| '-' \|\| s.Driver.driverId          as standing_id,` | A unique key: the round plus the driver. |
+| 12 | `race_id,` | Standings after which race. |
+| 13 | `season,` | Season. |
+| 14 | `round,` | Round. |
+| 15 | `s.Driver.driverId                            as driver_id,` | Which driver. |
+| 16 | `try_cast(s.position as integer)              as championship_position,` | The driver's position in the championship after that round. |
+| 17 | `try_cast(s.points as double)                 as points,` | Championship points after that round. |
+| 18 | `try_cast(s.wins as integer)                  as wins` | Wins so far this season. |
+| 19 | `from exploded` | Reads from the CTE. |
+
+## 26. Staging model: stg_constructor_standings.sql
+
+**File:** `dbt/models/staging/stg_constructor_standings.sql`
+
+One row per team per round: the constructors' championship table after every race.
+
+```sql
+  1  with exploded as (
+  2      select
+  3          cast(season as integer) * 100 + cast("round" as integer) as race_id,
+  4          cast(season as integer)                                  as season,
+  5          cast("round" as integer)                                 as round,
+  6          unnest(ConstructorStandings) as s
+  7      from {{ source('raw', 'constructor_standings') }}
+  8  )
+  9  
+ 10  select
+ 11      race_id || '-' || s.Constructor.constructorId as standing_id,
+ 12      race_id,
+ 13      season,
+ 14      round,
+ 15      s.Constructor.constructorId                   as constructor_id,
+ 16      try_cast(s.position as integer)               as championship_position,
+ 17      try_cast(s.points as double)                  as points,
+ 18      try_cast(s.wins as integer)                   as wins
+ 19  from exploded
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with exploded as (` | Starts a CTE called exploded. |
+| 2 | `select` | Inside the CTE. |
+| 3 | `cast(season as integer) * 100 + cast("round" as integer) as race_id,` | The race key. |
+| 4 | `cast(season as integer)                                  as season,` | Season as a number. |
+| 5 | `cast("round" as integer)                                 as round,` | Round as a number. |
+| 6 | `unnest(ConstructorStandings) as s` | Unpacks the constructor standings list into rows. |
+| 7 | `from {{ source('raw', 'constructor_standings') }}` | Reads the raw constructor standings table. |
+| 8 | `)` | Ends the CTE. |
+| 10 | `select` | The main query. |
+| 11 | `race_id \|\| '-' \|\| s.Constructor.constructorId as standing_id,` | A unique key: the round plus the team. |
+| 12 | `race_id,` | Standings after which race. |
+| 13 | `season,` | Season. |
+| 14 | `round,` | Round. |
+| 15 | `s.Constructor.constructorId                   as constructor_id,` | Which team. |
+| 16 | `try_cast(s.position as integer)               as championship_position,` | The team's position in the constructors' championship. |
+| 17 | `try_cast(s.points as double)                  as points,` | Team points after that round. |
+| 18 | `try_cast(s.wins as integer)                   as wins` | Team wins so far this season. |
+| 19 | `from exploded` | Reads from the CTE. |
+
+## 27. Staging tests for the new tables: schema_phase2.yml
+
+**File:** `dbt/models/staging/schema_phase2.yml`
+
+Tests for the five new staging models, in a second file so the first one stays easy to read. Each model gets a unique, not-null key and relationship tests proving every race, driver and team exists in the parent staging table.
+
+```yaml
+  1  version: 2
+  2  
+  3  models:
+  4    - name: stg_qualifying
+  5      columns:
+  6        - name: qualifying_id
+  7          tests: [unique, not_null]
+  8        - name: race_id
+  9          tests:
+ 10            - not_null
+ 11            - relationships:
+ 12                arguments:
+ 13                  to: ref('stg_races')
+ 14                  field: race_id
+ 15        - name: driver_id
+ 16          tests:
+ 17            - not_null
+ 18            - relationships:
+ 19                arguments:
+ 20                  to: ref('stg_drivers')
+ 21                  field: driver_id
+ 22        - name: constructor_id
+ 23          tests:
+ 24            - not_null
+ 25            - relationships:
+ 26                arguments:
+ 27                  to: ref('stg_constructors')
+ 28                  field: constructor_id
+ 29  
+ 30    - name: stg_sprint_results
+ 31      columns:
+ 32        - name: sprint_result_id
+ 33          tests: [unique, not_null]
+ 34        - name: race_id
+ 35          tests:
+ 36            - not_null
+ 37            - relationships:
+ 38                arguments:
+ 39                  to: ref('stg_races')
+ 40                  field: race_id
+ 41        - name: driver_id
+ 42          tests:
+ 43            - not_null
+ 44            - relationships:
+ 45                arguments:
+ 46                  to: ref('stg_drivers')
+ 47                  field: driver_id
+ 48        - name: constructor_id
+ 49          tests:
+ 50            - not_null
+ 51            - relationships:
+ 52                arguments:
+ 53                  to: ref('stg_constructors')
+ 54                  field: constructor_id
+ 55  
+ 56    - name: stg_pit_stops
+ 57      columns:
+ 58        - name: pit_stop_id
+ 59          tests: [unique, not_null]
+ 60        - name: race_id
+ 61          tests:
+ 62            - not_null
+ 63            - relationships:
+ 64                arguments:
+ 65                  to: ref('stg_races')
+ 66                  field: race_id
+ 67        - name: driver_id
+ 68          tests:
+ 69            - not_null
+ 70            - relationships:
+ 71                arguments:
+ 72                  to: ref('stg_drivers')
+ 73                  field: driver_id
+ 74  
+ 75    - name: stg_driver_standings
+ 76      columns:
+ 77        - name: standing_id
+ 78          tests: [unique, not_null]
+ 79        - name: race_id
+ 80          tests:
+ 81            - not_null
+ 82            - relationships:
+ 83                arguments:
+ 84                  to: ref('stg_races')
+ 85                  field: race_id
+ 86        - name: driver_id
+ 87          tests:
+ 88            - not_null
+ 89            - relationships:
+ 90                arguments:
+ 91                  to: ref('stg_drivers')
+ 92                  field: driver_id
+ 93  
+ 94    - name: stg_constructor_standings
+ 95      columns:
+ 96        - name: standing_id
+ 97          tests: [unique, not_null]
+ 98        - name: race_id
+ 99          tests:
+100            - not_null
+101            - relationships:
+102                arguments:
+103                  to: ref('stg_races')
+104                  field: race_id
+105        - name: constructor_id
+106          tests:
+107            - not_null
+108            - relationships:
+109                arguments:
+110                  to: ref('stg_constructors')
+111                  field: constructor_id
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `version: 2` | dbt property-file format version. |
+| 3 | `models:` | Starts the list of models. |
+| 4 | `- name: stg_qualifying` | A staging model to test. |
+| 5 | `columns:` | Its columns. |
+| 6 | `- name: qualifying_id` | The made-up key column. |
+| 7 | `tests: [unique, not_null]` | No duplicates and no blanks. |
+| 8 | `- name: race_id` | A foreign key. |
+| 9 | `tests:` | A list of tests. |
+| 10 | `- not_null` | Must always be present. |
+| 11 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 12 | `arguments:` | The test's settings. |
+| 13 | `to: ref('stg_races')` | The parent model. |
+| 14 | `field: race_id` | The matching parent column. |
+| 15 | `- name: driver_id` | A foreign key. |
+| 16 | `tests:` | A list of tests. |
+| 17 | `- not_null` | Must always be present. |
+| 18 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 19 | `arguments:` | The test's settings. |
+| 20 | `to: ref('stg_drivers')` | The parent model. |
+| 21 | `field: driver_id` | The matching parent column. |
+| 22 | `- name: constructor_id` | A foreign key. |
+| 23 | `tests:` | A list of tests. |
+| 24 | `- not_null` | Must always be present. |
+| 25 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 26 | `arguments:` | The test's settings. |
+| 27 | `to: ref('stg_constructors')` | The parent model. |
+| 28 | `field: constructor_id` | The matching parent column. |
+| 30 | `- name: stg_sprint_results` | A staging model to test. |
+| 31 | `columns:` | Its columns. |
+| 32 | `- name: sprint_result_id` | The made-up key column. |
+| 33 | `tests: [unique, not_null]` | No duplicates and no blanks. |
+| 34 | `- name: race_id` | A foreign key. |
+| 35 | `tests:` | A list of tests. |
+| 36 | `- not_null` | Must always be present. |
+| 37 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 38 | `arguments:` | The test's settings. |
+| 39 | `to: ref('stg_races')` | The parent model. |
+| 40 | `field: race_id` | The matching parent column. |
+| 41 | `- name: driver_id` | A foreign key. |
+| 42 | `tests:` | A list of tests. |
+| 43 | `- not_null` | Must always be present. |
+| 44 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 45 | `arguments:` | The test's settings. |
+| 46 | `to: ref('stg_drivers')` | The parent model. |
+| 47 | `field: driver_id` | The matching parent column. |
+| 48 | `- name: constructor_id` | A foreign key. |
+| 49 | `tests:` | A list of tests. |
+| 50 | `- not_null` | Must always be present. |
+| 51 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 52 | `arguments:` | The test's settings. |
+| 53 | `to: ref('stg_constructors')` | The parent model. |
+| 54 | `field: constructor_id` | The matching parent column. |
+| 56 | `- name: stg_pit_stops` | A staging model to test. |
+| 57 | `columns:` | Its columns. |
+| 58 | `- name: pit_stop_id` | The made-up key column. |
+| 59 | `tests: [unique, not_null]` | No duplicates and no blanks. |
+| 60 | `- name: race_id` | A foreign key. |
+| 61 | `tests:` | A list of tests. |
+| 62 | `- not_null` | Must always be present. |
+| 63 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 64 | `arguments:` | The test's settings. |
+| 65 | `to: ref('stg_races')` | The parent model. |
+| 66 | `field: race_id` | The matching parent column. |
+| 67 | `- name: driver_id` | A foreign key. |
+| 68 | `tests:` | A list of tests. |
+| 69 | `- not_null` | Must always be present. |
+| 70 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 71 | `arguments:` | The test's settings. |
+| 72 | `to: ref('stg_drivers')` | The parent model. |
+| 73 | `field: driver_id` | The matching parent column. |
+| 75 | `- name: stg_driver_standings` | A staging model to test. |
+| 76 | `columns:` | Its columns. |
+| 77 | `- name: standing_id` | The made-up key column. |
+| 78 | `tests: [unique, not_null]` | No duplicates and no blanks. |
+| 79 | `- name: race_id` | A foreign key. |
+| 80 | `tests:` | A list of tests. |
+| 81 | `- not_null` | Must always be present. |
+| 82 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 83 | `arguments:` | The test's settings. |
+| 84 | `to: ref('stg_races')` | The parent model. |
+| 85 | `field: race_id` | The matching parent column. |
+| 86 | `- name: driver_id` | A foreign key. |
+| 87 | `tests:` | A list of tests. |
+| 88 | `- not_null` | Must always be present. |
+| 89 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 90 | `arguments:` | The test's settings. |
+| 91 | `to: ref('stg_drivers')` | The parent model. |
+| 92 | `field: driver_id` | The matching parent column. |
+| 94 | `- name: stg_constructor_standings` | A staging model to test. |
+| 95 | `columns:` | Its columns. |
+| 96 | `- name: standing_id` | The made-up key column. |
+| 97 | `tests: [unique, not_null]` | No duplicates and no blanks. |
+| 98 | `- name: race_id` | A foreign key. |
+| 99 | `tests:` | A list of tests. |
+| 100 | `- not_null` | Must always be present. |
+| 101 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 102 | `arguments:` | The test's settings. |
+| 103 | `to: ref('stg_races')` | The parent model. |
+| 104 | `field: race_id` | The matching parent column. |
+| 105 | `- name: constructor_id` | A foreign key. |
+| 106 | `tests:` | A list of tests. |
+| 107 | `- not_null` | Must always be present. |
+| 108 | `- relationships:` | Must exist in the parent table (no orphans). |
+| 109 | `arguments:` | The test's settings. |
+| 110 | `to: ref('stg_constructors')` | The parent model. |
+| 111 | `field: constructor_id` | The matching parent column. |
+
+## 28. Fact: fct_qualifying.sql
+
+**File:** `dbt/models/marts/fct_qualifying.sql`
+
+Grain: one row per driver per qualifying session. Qualifying position and times are the best predictors of race results, so this fact feeds the prediction model later.
+
+```sql
+  1  with qualifying as (
+  2      select * from {{ ref('stg_qualifying') }}
+  3  ),
+  4  
+  5  races as (
+  6      select race_id, circuit_id from {{ ref('stg_races') }}
+  7  )
+  8  
+  9  select
+ 10      q.qualifying_id,
+ 11      q.race_id,
+ 12      q.driver_id,
+ 13      q.constructor_id,
+ 14      races.circuit_id,
+ 15      q.qualifying_position,
+ 16      q.q1_seconds,
+ 17      q.q2_seconds,
+ 18      q.q3_seconds,
+ 19      q.q3_seconds is not null as reached_q3,
+ 20      q.q3_seconds - min(q.q3_seconds) over (partition by q.race_id) as gap_to_pole_seconds
+ 21  from qualifying as q
+ 22  inner join races on q.race_id = races.race_id
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with qualifying as (` | Starts a CTE with the staging qualifying rows. |
+| 2 | `select * from {{ ref('stg_qualifying') }}` | All columns from stg_qualifying. |
+| 3 | `),` | Ends the first CTE (the comma means another follows). |
+| 5 | `races as (` | The second CTE. |
+| 6 | `select race_id, circuit_id from {{ ref('stg_races') }}` | We only need the race key and its circuit. |
+| 7 | `)` | Ends the CTE. |
+| 9 | `select` | The main query. |
+| 10 | `q.qualifying_id,` | Primary key of the fact. q is the alias of the qualifying CTE. |
+| 11 | `q.race_id,` | Foreign key to dim_race. |
+| 12 | `q.driver_id,` | Foreign key to dim_driver. |
+| 13 | `q.constructor_id,` | Foreign key to dim_constructor. |
+| 14 | `races.circuit_id,` | Foreign key to dim_circuit, brought in by the join. |
+| 15 | `q.qualifying_position,` | Measure: where the driver qualified, with 1 being pole. |
+| 16 | `q.q1_seconds,` | Measure: Q1 time in seconds. |
+| 17 | `q.q2_seconds,` | Measure: Q2 time in seconds. |
+| 18 | `q.q3_seconds,` | Measure: Q3 time in seconds. |
+| 19 | `q.q3_seconds is not null as reached_q3,` | A true/false flag: q3_seconds is not null is true when the driver set a Q3 time. A comparison like this can be selected as a column. |
+| 20 | `q.q3_seconds - min(q.q3_seconds) over (partition by q.race_id) as gap_to_pole_seconds` | Gap to pole. min(...) over (partition by race_id) is a WINDOW FUNCTION: it finds the fastest Q3 time within each race without collapsing the rows (unlike GROUP BY). Subtracting it from the driver's own Q3 time gives the gap, which is empty for drivers who did not reach Q3. |
+| 21 | `from qualifying as q` | Main table with the alias q. |
+| 22 | `inner join races on q.race_id = races.race_id` | Adds circuit_id by matching on race_id. |
+
+## 29. Fact: fct_pit_stops.sql
+
+**File:** `dbt/models/marts/fct_pit_stops.sql`
+
+Grain: one row per pit stop. It links to the same dimensions as the results fact, which is what makes this a constellation of facts sharing dimensions.
+
+```sql
+  1  with pit_stops as (
+  2      select * from {{ ref('stg_pit_stops') }}
+  3  ),
+  4  
+  5  results as (
+  6      select race_id, driver_id, constructor_id from {{ ref('stg_results') }}
+  7  ),
+  8  
+  9  races as (
+ 10      select race_id, circuit_id from {{ ref('stg_races') }}
+ 11  )
+ 12  
+ 13  select
+ 14      p.pit_stop_id,
+ 15      p.race_id,
+ 16      p.driver_id,
+ 17      results.constructor_id,
+ 18      races.circuit_id,
+ 19      p.stop_number,
+ 20      p.lap_number,
+ 21      p.duration_seconds,
+ 22      p.local_time
+ 23  from pit_stops as p
+ 24  inner join results
+ 25      on p.race_id = results.race_id
+ 26      and p.driver_id = results.driver_id
+ 27  inner join races on p.race_id = races.race_id
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with pit_stops as (` | Starts a CTE with the pit stops. |
+| 2 | `select * from {{ ref('stg_pit_stops') }}` | All columns from stg_pit_stops. |
+| 3 | `),` | Ends the CTE. |
+| 5 | `results as (` | Second CTE: the race results. |
+| 6 | `select race_id, driver_id, constructor_id from {{ ref('stg_results') }}` | A pit stop row does not say which team the driver was in, so we borrow constructor_id from the results. |
+| 7 | `),` | Ends the CTE. |
+| 9 | `races as (` | Third CTE. |
+| 10 | `select race_id, circuit_id from {{ ref('stg_races') }}` | The race key and its circuit. |
+| 11 | `)` | Ends the CTE. |
+| 13 | `select` | The main query. |
+| 14 | `p.pit_stop_id,` | Primary key of the fact. |
+| 15 | `p.race_id,` | Foreign key to dim_race. |
+| 16 | `p.driver_id,` | Foreign key to dim_driver. |
+| 17 | `results.constructor_id,` | Foreign key to dim_constructor, found through the results join. This lets you compare pit crews by team. |
+| 18 | `races.circuit_id,` | Foreign key to dim_circuit. |
+| 19 | `p.stop_number,` | Measure: which stop this was (1, 2, 3...). |
+| 20 | `p.lap_number,` | Measure: the lap number of the stop. |
+| 21 | `p.duration_seconds,` | Measure: time in the pit lane in seconds. Red-flag and penalty stops can be much longer than normal stops. |
+| 22 | `p.local_time` | Local clock time of the stop. |
+| 23 | `from pit_stops as p` | Main table with the alias p. |
+| 24 | `inner join results` | Joins to results. A join can have several conditions, written across lines for readability. |
+| 25 | `on p.race_id = results.race_id` | First condition: same race... |
+| 26 | `and p.driver_id = results.driver_id` | ...and same driver. Together they find that driver's results row for the race. An inner join drops any pit stop with no matching result. |
+| 27 | `inner join races on p.race_id = races.race_id` | Adds circuit_id by matching on race_id. |
+
+## 30. Fact: fct_driver_standings.sql
+
+**File:** `dbt/models/marts/fct_driver_standings.sql`
+
+Grain: one row per driver per round. Drawing points against round gives the title-fight chart. This model introduces window functions.
+
+```sql
+  1  select
+  2      standing_id,
+  3      race_id,
+  4      driver_id,
+  5      season,
+  6      round,
+  7      championship_position,
+  8      points,
+  9      wins,
+ 10      points - coalesce(
+ 11          lag(points) over (partition by driver_id, season order by round),
+ 12          0
+ 13      ) as points_scored_in_round,
+ 14      championship_position = 1 as is_championship_leader
+ 15  from {{ ref('stg_driver_standings') }}
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `select` | The query. No CTE is needed here because it reads one staging model. |
+| 2 | `standing_id,` | Primary key of the fact. |
+| 3 | `race_id,` | Foreign key to dim_race: the standings were taken after this race. |
+| 4 | `driver_id,` | Foreign key to dim_driver. |
+| 5 | `season,` | Season, kept on the fact because every championship chart filters by season. |
+| 6 | `round,` | Round within the season, used to order the standings. |
+| 7 | `championship_position,` | The driver's championship position after the round. |
+| 8 | `points,` | Championship points after the round. |
+| 9 | `wins,` | Wins so far this season. |
+| 10 | `points - coalesce(` | How many points the driver scored in this round: points now minus points after the previous round. coalesce(x, 0) replaces an empty value with 0, which covers a driver's first round. |
+| 11 | `lag(points) over (partition by driver_id, season order by round),` | lag(points) is a WINDOW FUNCTION that looks at the previous row. partition by driver_id, season makes it restart for each driver and season, and order by round puts the rows in race order. |
+| 12 | `0` | The 0 is the fallback value used by coalesce. |
+| 13 | `) as points_scored_in_round,` | Closes coalesce and names the column. The value includes sprint points and any points adjustments. |
+| 14 | `championship_position = 1 as is_championship_leader` | True for whoever leads the championship after that round. Used to draw the title fight. |
+| 15 | `from {{ ref('stg_driver_standings') }}` | Reads the staging model. |
+
+## 31. Fact: fct_constructor_standings.sql
+
+**File:** `dbt/models/marts/fct_constructor_standings.sql`
+
+Grain: one row per team per round. The same pattern as the driver version.
+
+```sql
+  1  select
+  2      standing_id,
+  3      race_id,
+  4      constructor_id,
+  5      season,
+  6      round,
+  7      championship_position,
+  8      points,
+  9      wins,
+ 10      points - coalesce(
+ 11          lag(points) over (partition by constructor_id, season order by round),
+ 12          0
+ 13      ) as points_scored_in_round,
+ 14      championship_position = 1 as is_championship_leader
+ 15  from {{ ref('stg_constructor_standings') }}
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `select` | The query, reading one staging model. |
+| 2 | `standing_id,` | Primary key of the fact. |
+| 3 | `race_id,` | Foreign key to dim_race. |
+| 4 | `constructor_id,` | Foreign key to dim_constructor. |
+| 5 | `season,` | Season, for filtering. |
+| 6 | `round,` | Round, for ordering. |
+| 7 | `championship_position,` | The team's position in the constructors' championship. |
+| 8 | `points,` | Team points after the round. |
+| 9 | `wins,` | Team wins so far this season. |
+| 10 | `points - coalesce(` | Points the team scored in this round, using the same window-function idea as the driver version, partitioned by team and season. |
+| 11 | `lag(points) over (partition by constructor_id, season order by round),` | lag(points) looks at the team's previous round. |
+| 12 | `0` | Fallback of 0 for a team's first round. |
+| 13 | `) as points_scored_in_round,` | Closes coalesce and names the column. |
+| 14 | `championship_position = 1 as is_championship_leader` | True for the team leading the constructors' championship. |
+| 15 | `from {{ ref('stg_constructor_standings') }}` | Reads the staging model. |
+
+## 32. Singular test: assert_pit_stop_durations_positive.sql
+
+**File:** `dbt/tests/assert_pit_stop_durations_positive.sql`
+
+A second business-rule test. A pit stop cannot take zero or negative time.
+
+```sql
+  1  select *
+  2  from {{ ref('fct_pit_stops') }}
+  3  where duration_seconds <= 0
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `select *` | Select every column of the rows that break the rule. |
+| 2 | `from {{ ref('fct_pit_stops') }}` | From the pit stop fact table. |
+| 3 | `where duration_seconds <= 0` | A pit stop with zero or negative duration is impossible, so any row returned fails the test. (A missing duration is not caught here, because NULL <= 0 is not true.) |
+
+## 33. Terminal commands you have used
 
 | Command | What it does |
 |---|---|
@@ -1302,10 +2377,11 @@ A singular test is a SQL file in the tests folder. It passes when the query retu
 | `dbt test --profiles-dir .` | Runs every data test and reports PASS or FAIL. |
 | `dbt run --select marts --profiles-dir .` | Builds only the models in the marts folder. --select lets you build part of the project. |
 | `unzip -o file.zip` | Unpacks a zip file into the current folder. -o overwrites existing files without asking. |
+| `dbt run --select stg_qualifying+` | The + means 'and everything downstream of it'. Builds that model plus every model that depends on it. +model means upstream instead. |
 | `caffeinate -i python script.py` | Keeps your Mac awake while a long script runs. Without it, the Mac may sleep and the download stalls. |
 | `python -c "..."` | Runs a one-line Python command without making a file. Handy for quick checks. |
 
-## 22. Reusable patterns: doing the next one on your own
+## 34. Reusable patterns: doing the next one on your own
 
 ### A. Add a new API extractor
 
@@ -1350,7 +2426,7 @@ A singular test is a SQL file in the tests folder. It passes when the query retu
 4. Read the first red error lines, not the last ones.
 5. Make it smaller: run on one season, or one model with dbt run --select stg_results.
 
-## 23. Problems you hit and what they taught
+## 35. Problems you hit and what they taught
 
 | What you saw | Why it happened | Fix |
 |---|---|---|
@@ -1365,14 +2441,15 @@ A singular test is a SQL file in the tests folder. It passes when the query retu
 | dbt deprecation warning on relationships tests | Newer dbt wants test settings nested under arguments. | Add the arguments: level (done in schema.yml above). |
 | dbt/.user.yml was committed | dbt writes a local anonymous-id file. | Add it to .gitignore and run git rm --cached dbt/.user.yml. |
 
-## 24. Data model
+## 36. Data model
 
 The star schema design is in [data-model.md](data-model.md).
 
 ![Star schema](data-model.png)
 
-## 25. Change log
+## 37. Change log
 
+- **5 Dec 2026:** Version 4. Phase 2 transformations: five staging models, the lap_time_to_seconds macro, and four new facts (fct_qualifying, fct_pit_stops, fct_driver_standings, fct_constructor_standings) with tests.
 - **5 Dec 2026:** Version 3. Adds ingestion/jolpica_extra.py (qualifying, sprints, pit stops, standings) and rewrites the loader to load six raw tables in a loop. Staging models for the new tables come next.
 - **5 Dec 2026:** Version 2. Adds the marts layer: dim_driver, dim_constructor, dim_race, dim_circuit and fct_race_results, with descriptions and 19 new tests (34 in total), plus a singular test.
 - **4 Dec 2026:** Version 1. Documents the extractor, the raw loader, the dbt project and the four staging models (15 tests passing). Adds the star schema design (data-model.md).

@@ -26,17 +26,20 @@ models:
         tests:
           - not_null
           - relationships:
-              to: ref('stg_races')
-              field: race_id
+              arguments:
+                to: ref('stg_races')
+                field: race_id
       - name: driver_id
         tests:
           - not_null
           - relationships:
-              to: ref('stg_drivers')
-              field: driver_id
+              arguments:
+                to: ref('stg_drivers')
+                field: driver_id
       - name: constructor_id
         tests:
           - not_null
           - relationships:
-              to: ref('stg_constructors')
-              field: constructor_id
+              arguments:
+                to: ref('stg_constructors')
+                field: constructor_id

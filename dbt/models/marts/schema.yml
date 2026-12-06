@@ -552,3 +552,112 @@ models:
         description: True during a red flag.
       - name: is_yellow_flag
         description: True during a yellow flag.
+
+  - name: rpt_tyre_degradation_by_circuit
+    description: Typical tyre degradation per circuit, season and compound, from fuel-corrected stint regressions. Positive means the tyre loses time every lap.
+    columns:
+      - name: degradation_id
+        description: Unique key made of circuit, season and compound.
+        tests: [unique, not_null]
+      - name: circuit_id
+        description: Which circuit.
+      - name: circuit_name
+        description: Circuit name.
+      - name: season
+        description: Championship year.
+      - name: compound
+        description: Dry tyre compound, SOFT, MEDIUM or HARD.
+      - name: stints
+        description: Number of stints the figures are based on.
+      - name: median_degradation_s_per_lap
+        description: Median degradation in seconds lost per lap of tyre age.
+      - name: mean_degradation_s_per_lap
+        description: Mean degradation in seconds lost per lap of tyre age.
+      - name: median_clean_laps
+        description: Typical number of clean laps in the stints.
+
+  - name: rpt_race_summary
+    description: One row per race with the winner, pole sitter, safety cars, weather, pit stops and retirements. The table behind a race report page.
+    columns:
+      - name: race_id
+        description: Unique race key built as season times 100 plus round.
+        tests: [unique, not_null]
+      - name: season
+        description: Championship year.
+      - name: round
+        description: Round number.
+      - name: race_name
+        description: Name of the Grand Prix.
+      - name: race_date
+        description: Date of the race.
+      - name: circuit_id
+        description: Which circuit.
+      - name: circuit_name
+        description: Circuit name.
+      - name: country
+        description: Country of the circuit.
+      - name: winner_name
+        description: Name of the race winner.
+      - name: winner_team
+        description: Team of the race winner.
+      - name: winner_grid_position
+        description: Grid position the winner started from.
+      - name: pole_sitter_name
+        description: Name of the driver who took pole position.
+      - name: pole_won_race
+        description: True when the pole sitter won the race.
+      - name: entries
+        description: Number of cars entered in the race.
+      - name: dnf_count
+        description: Number of cars that did not finish.
+      - name: race_laps
+        description: Number of laps raced. Empty if lap data is missing.
+      - name: safety_car_periods
+        description: Number of safety car periods. Empty if no track data.
+      - name: safety_car_seconds
+        description: Total seconds spent under the safety car.
+      - name: virtual_safety_car_periods
+        description: Number of virtual safety car periods.
+      - name: red_flag_periods
+        description: Number of red flag periods.
+      - name: had_rain
+        description: True when rain was recorded at any point during the race.
+      - name: avg_air_temp_c
+        description: Average air temperature in degrees Celsius.
+      - name: avg_track_temp_c
+        description: Average track temperature in degrees Celsius.
+      - name: avg_wind_speed_ms
+        description: Average wind speed in metres per second.
+      - name: pit_stops
+        description: Total number of pit stops.
+      - name: median_pit_stop_seconds
+        description: Median pit lane time in seconds, ignoring stops over 60 seconds.
+
+  - name: rpt_teammate_head_to_head
+    description: One row per driver and teammate pairing per season. How often the driver beat the teammate in qualifying and in the race.
+    columns:
+      - name: pairing_id
+        description: Unique key made of season, team, driver and teammate.
+        tests: [unique, not_null]
+      - name: season
+        description: Championship year.
+      - name: constructor_id
+        description: Which team the pair shared.
+      - name: driver_id
+        description: The driver described.
+      - name: driver_name
+        description: The driver name.
+      - name: teammate_id
+        description: The teammate.
+      - name: teammate_name
+        description: The teammate name.
+      - name: races_together
+        description: Number of races both drove for the team.
+      - name: qualifying_wins
+        description: Races in which the driver qualified ahead of the teammate.
+      - name: race_wins_vs_teammate
+        description: Races in which the driver finished ahead of the teammate by classified position.
+      - name: avg_qualifying_gap_seconds
+        description: Average Q3 gap to the teammate in seconds. Negative means the driver was faster.
+      - name: avg_finish_advantage
+        description: Average number of places the driver finished ahead of the teammate. Positive means ahead.

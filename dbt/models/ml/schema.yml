@@ -1,0 +1,95 @@
+version: 2
+
+models:
+  - name: ml_pre_race_features
+    description: One row per driver per race for machine learning. Features that were known before or at the start of the race, plus the targets to predict. Form features use earlier races only.
+    columns:
+      - name: result_id
+        description: Unique key of the race result. Joins to fct_race_results.
+        tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('fct_race_results')
+                field: result_id
+      - name: race_id
+        description: Which race.
+      - name: driver_id
+        description: Which driver.
+      - name: constructor_id
+        description: Which team.
+      - name: circuit_id
+        description: Which circuit.
+      - name: season
+        description: Championship year.
+      - name: round
+        description: Round number.
+      - name: race_date
+        description: Date of the race. Used to split data into train and test sets by time.
+      - name: finish_position
+        description: TARGET. Classified finishing position.
+      - name: points
+        description: TARGET. Points scored.
+      - name: is_win
+        description: TARGET. True when the driver won.
+      - name: is_podium
+        description: TARGET. True when the driver finished in the top three.
+        tests: [not_null]
+      - name: is_points_finish
+        description: TARGET. True when the driver scored points.
+      - name: is_dnf
+        description: TARGET. True when the driver did not finish.
+        tests: [not_null]
+      - name: finish_class
+        description: Class of the finish status, such as finished, incident or mechanical. Not to be used as an input.
+      - name: is_dnf_mechanical
+        description: TARGET. True for a mechanical failure.
+      - name: is_dnf_incident
+        description: TARGET. True for an incident retirement such as a crash or collision.
+      - name: grid_position
+        description: Starting grid position. 0 means a pit lane start.
+      - name: is_pit_lane_start
+        description: True when the driver started from the pit lane.
+      - name: qualifying_position
+        description: Position achieved in qualifying.
+      - name: gap_to_pole_seconds
+        description: Q3 gap to pole in seconds. Empty if the driver did not reach Q3.
+      - name: reached_q3
+        description: True when the driver reached Q3.
+      - name: start_compound
+        description: Tyre compound on lap 1. Known at the start of the race.
+      - name: start_tyre_age_laps
+        description: Age of the starting tyre set in laps. Above 1 means used tyres.
+      - name: championship_points_before_race
+        description: Driver championship points before this race.
+      - name: championship_position_before_race
+        description: Driver championship position before this race.
+      - name: driver_avg_finish_last5
+        description: Driver average finishing position over the previous 5 races. Empty for early races.
+      - name: driver_avg_points_last5
+        description: Driver average points over the previous 5 races.
+      - name: driver_dnf_rate_last10
+        description: Share of the driver previous 10 races that ended in a DNF.
+      - name: driver_avg_finish_at_circuit_history
+        description: Driver average finishing position at this circuit in earlier seasons.
+      - name: team_avg_points_last5
+        description: Team average points per driver over the previous 5 races.
+      - name: team_dnf_rate_last10
+        description: Share of the team cars that did not finish in the previous 10 races.
+      - name: circuit_dnf_rate_history
+        description: Average DNF rate at this circuit in earlier seasons.
+      - name: circuit_positions_gained_history
+        description: Average places gained from start to finish at this circuit in earlier seasons.
+      - name: race_had_rain
+        description: True when rain was recorded during the race. Stands in for a forecast.
+      - name: race_avg_track_temp_c
+        description: Average track temperature during the race in degrees Celsius.
+      - name: race_avg_air_temp_c
+        description: Average air temperature during the race in degrees Celsius.
+      - name: race_avg_wind_speed_ms
+        description: Average wind speed during the race in metres per second.
+      - name: race_avg_humidity_pct
+        description: Average relative humidity during the race in percent.
+      - name: is_ground_effect_era
+        description: True for seasons from 2022, after the regulation change.

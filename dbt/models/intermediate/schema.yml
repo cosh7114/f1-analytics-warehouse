@@ -1,0 +1,86 @@
+version: 2
+
+models:
+  - name: int_tyre_degradation_by_stint
+    description: One row per driver per tyre stint with at least 8 clean laps. Estimated tyre degradation in seconds per lap after correcting for fuel burn.
+    columns:
+      - name: stint_id
+        description: Unique key made of race_id, driver_id and stint number.
+        tests: [unique, not_null]
+      - name: race_id
+        description: Which race.
+      - name: driver_id
+        description: Which driver.
+      - name: constructor_id
+        description: Which team.
+      - name: circuit_id
+        description: Which circuit.
+      - name: stint_number
+        description: Stint number within the race.
+      - name: compound
+        description: Tyre compound.
+      - name: clean_laps
+        description: Number of clean laps used.
+      - name: first_tyre_age
+        description: Tyre age on the first clean lap.
+      - name: last_tyre_age
+        description: Tyre age on the last clean lap.
+      - name: raw_slope_seconds_per_lap
+        description: Slope of lap time against tyre age with no fuel correction. Negative means the car got quicker despite tyre wear.
+      - name: degradation_seconds_per_lap
+        description: Fuel-corrected slope of lap time against tyre age. Positive means the tyre loses this many seconds every lap.
+      - name: r_squared
+        description: How well a straight line fits the stint, from 0 to 1. Low values mean a noisy stint.
+
+  - name: int_finish_status_class
+    description: One row per race result with the finish status grouped into a class such as finished, incident or mechanical.
+    columns:
+      - name: result_id
+        description: Unique key of the race result.
+        tests: [unique, not_null]
+      - name: finish_status
+        description: The raw finish status from the API.
+      - name: finish_class
+        description: Group the status belongs to.
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [finished, disqualified, did_not_start, incident, other, mechanical]
+
+  - name: int_teammate_battles
+    description: One row per driver per teammate per race, with both drivers qualifying and finishing positions side by side.
+    columns:
+      - name: battle_id
+        description: Unique key made of race_id, driver_id and teammate_id.
+        tests: [unique, not_null]
+      - name: race_id
+        description: Which race.
+      - name: season
+        description: Championship year.
+      - name: round
+        description: Round number.
+      - name: constructor_id
+        description: The shared team.
+      - name: driver_id
+        description: The driver described.
+      - name: teammate_id
+        description: The teammate.
+      - name: qualifying_position
+        description: The driver qualifying position.
+      - name: teammate_qualifying_position
+        description: The teammate qualifying position.
+      - name: finish_position
+        description: The driver finishing position.
+      - name: teammate_finish_position
+        description: The teammate finishing position.
+      - name: qualifying_gap_seconds
+        description: Driver Q3 time minus teammate Q3 time. Negative means the driver was faster.
+      - name: beat_teammate_in_qualifying
+        description: True when the driver qualified ahead of the teammate.
+      - name: beat_teammate_in_race
+        description: True when the driver finished ahead of the teammate by classified position.
+      - name: is_dnf
+        description: True when the driver did not finish.
+      - name: teammate_is_dnf
+        description: True when the teammate did not finish.

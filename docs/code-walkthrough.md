@@ -25,7 +25,10 @@ f1.duckdb  ->  raw tables (race_results, qualifying, sprint, pit_stops, standing
 dbt staging models  (TRANSFORM: clean views in schema staging)
    |
    v
-dbt marts  (dimensions and the fact table, in schema marts; see data-model.md)
+dbt marts  (dimensions, facts and report tables, in schema marts; see data-model.md)
+   |
+   v
+dbt analysis and ML feature tables  (schemas intermediate and ml; see prediction-models.md)
    |
    v
 dashboards and prediction models
@@ -54,8 +57,19 @@ f1-analytics-warehouse/
 |   |   |-- stg_results.sql
 |   |   |-- stg_drivers.sql
 |   |   `-- stg_constructors.sql
+|   |-- models/intermediate/
+|   |   |-- schema.yml
+|   |   |-- int_tyre_degradation_by_stint.sql
+|   |   |-- int_finish_status_class.sql
+|   |   `-- int_teammate_battles.sql
+|   |-- models/ml/
+|   |   |-- schema.yml
+|   |   `-- ml_pre_race_features.sql
 |   |-- models/marts/
 |   |   |-- schema.yml
+|   |   |-- rpt_race_summary.sql
+|   |   |-- rpt_tyre_degradation_by_circuit.sql
+|   |   |-- rpt_teammate_head_to_head.sql
 |   |   |-- dim_driver.sql
 |   |   |-- dim_constructor.sql
 |   |   |-- dim_race.sql
@@ -66,7 +80,8 @@ f1-analytics-warehouse/
 |   |-- code-walkthrough.md / .pdf
 |   |-- data-model.md
 |   |-- data-model.png
-|   `-- data-sources.md
+|   |-- data-sources.md
+|   `-- prediction-models.md
 |-- data/            (ignored by git)
 `-- f1.duckdb        (ignored by git)
 ```
@@ -840,6 +855,15 @@ TRANSFORM step. This is the main settings file for the dbt project. YAML uses in
  14      marts:
  15        +materialized: table
  16        +schema: marts
+ 17      intermediate:
+ 18        +materialized: view
+ 19        +schema: intermediate
+ 20      ml:
+ 21        +materialized: table
+ 22        +schema: ml
+ 23  
+ 24  vars:
+ 25    fuel_effect_seconds_per_lap: 0.035
 ```
 
 | Line | Code | What it does |
@@ -858,6 +882,14 @@ TRANSFORM step. This is the main settings file for the dbt project. YAML uses in
 | 14 | `marts:` | Applies to the folder models/marts (the dimension and fact tables). |
 | 15 | `+materialized: table` | Build these as real TABLES that store their data. Marts are queried by dashboards and the LLM, so they should be fast. Staging stays as cheap views. |
 | 16 | `+schema: marts` | Put the tables in a schema called marts. |
+| 17 | `intermediate:` | Applies to the folder models/intermediate, for building blocks that are not meant for end users. |
+| 18 | `+materialized: view` | Intermediate models are views. |
+| 19 | `+schema: intermediate` | Put them in a schema called intermediate. |
+| 20 | `ml:` | Applies to the folder models/ml, which holds tables of features for machine learning. |
+| 21 | `+materialized: table` | Feature tables are stored as real tables, so training code can read them fast. |
+| 22 | `+schema: ml` | Put them in a schema called ml. |
+| 24 | `vars:` | Project-wide variables, which models read with var('name'). |
+| 25 | `fuel_effect_seconds_per_lap: 0.035` | How many seconds per lap a car gains from burning fuel. The tyre degradation model uses it. Changing it here re-tunes the whole analysis. |
 
 ## 8. dbt connection profile: dbt/profiles.yml
 
@@ -1958,6 +1990,115 @@ Same file type as the staging schema.yml, with two upgrades. Tests now prove the
 552          description: True during a red flag.
 553        - name: is_yellow_flag
 554          description: True during a yellow flag.
+555  
+556    - name: rpt_tyre_degradation_by_circuit
+557      description: Typical tyre degradation per circuit, season and compound, from fuel-corrected stint regressions. Positive means the tyre loses time every lap.
+558      columns:
+559        - name: degradation_id
+560          description: Unique key made of circuit, season and compound.
+561          tests: [unique, not_null]
+562        - name: circuit_id
+563          description: Which circuit.
+564        - name: circuit_name
+565          description: Circuit name.
+566        - name: season
+567          description: Championship year.
+568        - name: compound
+569          description: Dry tyre compound, SOFT, MEDIUM or HARD.
+570        - name: stints
+571          description: Number of stints the figures are based on.
+572        - name: median_degradation_s_per_lap
+573          description: Median degradation in seconds lost per lap of tyre age.
+574        - name: mean_degradation_s_per_lap
+575          description: Mean degradation in seconds lost per lap of tyre age.
+576        - name: median_clean_laps
+577          description: Typical number of clean laps in the stints.
+578  
+579    - name: rpt_race_summary
+580      description: One row per race with the winner, pole sitter, safety cars, weather, pit stops and retirements. The table behind a race report page.
+581      columns:
+582        - name: race_id
+583          description: Unique race key built as season times 100 plus round.
+584          tests: [unique, not_null]
+585        - name: season
+586          description: Championship year.
+587        - name: round
+588          description: Round number.
+589        - name: race_name
+590          description: Name of the Grand Prix.
+591        - name: race_date
+592          description: Date of the race.
+593        - name: circuit_id
+594          description: Which circuit.
+595        - name: circuit_name
+596          description: Circuit name.
+597        - name: country
+598          description: Country of the circuit.
+599        - name: winner_name
+600          description: Name of the race winner.
+601        - name: winner_team
+602          description: Team of the race winner.
+603        - name: winner_grid_position
+604          description: Grid position the winner started from.
+605        - name: pole_sitter_name
+606          description: Name of the driver who took pole position.
+607        - name: pole_won_race
+608          description: True when the pole sitter won the race.
+609        - name: entries
+610          description: Number of cars entered in the race.
+611        - name: dnf_count
+612          description: Number of cars that did not finish.
+613        - name: race_laps
+614          description: Number of laps raced. Empty if lap data is missing.
+615        - name: safety_car_periods
+616          description: Number of safety car periods. Empty if no track data.
+617        - name: safety_car_seconds
+618          description: Total seconds spent under the safety car.
+619        - name: virtual_safety_car_periods
+620          description: Number of virtual safety car periods.
+621        - name: red_flag_periods
+622          description: Number of red flag periods.
+623        - name: had_rain
+624          description: True when rain was recorded at any point during the race.
+625        - name: avg_air_temp_c
+626          description: Average air temperature in degrees Celsius.
+627        - name: avg_track_temp_c
+628          description: Average track temperature in degrees Celsius.
+629        - name: avg_wind_speed_ms
+630          description: Average wind speed in metres per second.
+631        - name: pit_stops
+632          description: Total number of pit stops.
+633        - name: median_pit_stop_seconds
+634          description: Median pit lane time in seconds, ignoring stops over 60 seconds.
+635  
+636    - name: rpt_teammate_head_to_head
+637      description: One row per driver and teammate pairing per season. How often the driver beat the teammate in qualifying and in the race.
+638      columns:
+639        - name: pairing_id
+640          description: Unique key made of season, team, driver and teammate.
+641          tests: [unique, not_null]
+642        - name: season
+643          description: Championship year.
+644        - name: constructor_id
+645          description: Which team the pair shared.
+646        - name: driver_id
+647          description: The driver described.
+648        - name: driver_name
+649          description: The driver name.
+650        - name: teammate_id
+651          description: The teammate.
+652        - name: teammate_name
+653          description: The teammate name.
+654        - name: races_together
+655          description: Number of races both drove for the team.
+656        - name: qualifying_wins
+657          description: Races in which the driver qualified ahead of the teammate.
+658        - name: race_wins_vs_teammate
+659          description: Races in which the driver finished ahead of the teammate by classified position.
+660        - name: avg_qualifying_gap_seconds
+661          description: Average Q3 gap to the teammate in seconds. Negative means the driver was faster.
+662        - name: avg_finish_advantage
+663          description: Average number of places the driver finished ahead of the teammate. Positive means ahead.
 ```
 
 | Line | Code | What it does |
@@ -2502,6 +2643,112 @@ Same file type as the staging schema.yml, with two upgrades. Tests now prove the
 | 552 | `description: True during a red flag.` | Plain-English meaning of the column. |
 | 553 | `- name: is_yellow_flag` | The column is_yellow_flag. |
 | 554 | `description: True during a yellow flag.` | Plain-English meaning of the column. |
+| 556 | `- name: rpt_tyre_degradation_by_circuit` | A model to document and test. |
+| 557 | `description: Typical tyre degradation per circuit, season and compound, from fuel-corrected stint regressions. Positive means the tyre loses time every lap.` | Plain-English summary of the whole table. |
+| 558 | `columns:` | Its columns. |
+| 559 | `- name: degradation_id` | The column degradation_id. |
+| 560 | `description: Unique key made of circuit, season and compound.` | Plain-English meaning of the column. |
+| 561 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 562 | `- name: circuit_id` | The column circuit_id. |
+| 563 | `description: Which circuit.` | Plain-English meaning of the column. |
+| 564 | `- name: circuit_name` | The column circuit_name. |
+| 565 | `description: Circuit name.` | Plain-English meaning of the column. |
+| 566 | `- name: season` | The column season. |
+| 567 | `description: Championship year.` | Plain-English meaning of the column. |
+| 568 | `- name: compound` | The column compound. |
+| 569 | `description: Dry tyre compound, SOFT, MEDIUM or HARD.` | Plain-English meaning of the column. |
+| 570 | `- name: stints` | The column stints. |
+| 571 | `description: Number of stints the figures are based on.` | Plain-English meaning of the column. |
+| 572 | `- name: median_degradation_s_per_lap` | The column median_degradation_s_per_lap. |
+| 573 | `description: Median degradation in seconds lost per lap of tyre age.` | Plain-English meaning of the column. |
+| 574 | `- name: mean_degradation_s_per_lap` | The column mean_degradation_s_per_lap. |
+| 575 | `description: Mean degradation in seconds lost per lap of tyre age.` | Plain-English meaning of the column. |
+| 576 | `- name: median_clean_laps` | The column median_clean_laps. |
+| 577 | `description: Typical number of clean laps in the stints.` | Plain-English meaning of the column. |
+| 579 | `- name: rpt_race_summary` | A model to document and test. |
+| 580 | `description: One row per race with the winner, pole sitter, safety cars, weather, pit stops and retirements. The table behind a race report page.` | Plain-English summary of the whole table. |
+| 581 | `columns:` | Its columns. |
+| 582 | `- name: race_id` | The column race_id. |
+| 583 | `description: Unique race key built as season times 100 plus round.` | Plain-English meaning of the column. |
+| 584 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 585 | `- name: season` | The column season. |
+| 586 | `description: Championship year.` | Plain-English meaning of the column. |
+| 587 | `- name: round` | The column round. |
+| 588 | `description: Round number.` | Plain-English meaning of the column. |
+| 589 | `- name: race_name` | The column race_name. |
+| 590 | `description: Name of the Grand Prix.` | Plain-English meaning of the column. |
+| 591 | `- name: race_date` | The column race_date. |
+| 592 | `description: Date of the race.` | Plain-English meaning of the column. |
+| 593 | `- name: circuit_id` | The column circuit_id. |
+| 594 | `description: Which circuit.` | Plain-English meaning of the column. |
+| 595 | `- name: circuit_name` | The column circuit_name. |
+| 596 | `description: Circuit name.` | Plain-English meaning of the column. |
+| 597 | `- name: country` | The column country. |
+| 598 | `description: Country of the circuit.` | Plain-English meaning of the column. |
+| 599 | `- name: winner_name` | The column winner_name. |
+| 600 | `description: Name of the race winner.` | Plain-English meaning of the column. |
+| 601 | `- name: winner_team` | The column winner_team. |
+| 602 | `description: Team of the race winner.` | Plain-English meaning of the column. |
+| 603 | `- name: winner_grid_position` | The column winner_grid_position. |
+| 604 | `description: Grid position the winner started from.` | Plain-English meaning of the column. |
+| 605 | `- name: pole_sitter_name` | The column pole_sitter_name. |
+| 606 | `description: Name of the driver who took pole position.` | Plain-English meaning of the column. |
+| 607 | `- name: pole_won_race` | The column pole_won_race. |
+| 608 | `description: True when the pole sitter won the race.` | Plain-English meaning of the column. |
+| 609 | `- name: entries` | The column entries. |
+| 610 | `description: Number of cars entered in the race.` | Plain-English meaning of the column. |
+| 611 | `- name: dnf_count` | The column dnf_count. |
+| 612 | `description: Number of cars that did not finish.` | Plain-English meaning of the column. |
+| 613 | `- name: race_laps` | The column race_laps. |
+| 614 | `description: Number of laps raced. Empty if lap data is missing.` | Plain-English meaning of the column. |
+| 615 | `- name: safety_car_periods` | The column safety_car_periods. |
+| 616 | `description: Number of safety car periods. Empty if no track data.` | Plain-English meaning of the column. |
+| 617 | `- name: safety_car_seconds` | The column safety_car_seconds. |
+| 618 | `description: Total seconds spent under the safety car.` | Plain-English meaning of the column. |
+| 619 | `- name: virtual_safety_car_periods` | The column virtual_safety_car_periods. |
+| 620 | `description: Number of virtual safety car periods.` | Plain-English meaning of the column. |
+| 621 | `- name: red_flag_periods` | The column red_flag_periods. |
+| 622 | `description: Number of red flag periods.` | Plain-English meaning of the column. |
+| 623 | `- name: had_rain` | The column had_rain. |
+| 624 | `description: True when rain was recorded at any point during the race.` | Plain-English meaning of the column. |
+| 625 | `- name: avg_air_temp_c` | The column avg_air_temp_c. |
+| 626 | `description: Average air temperature in degrees Celsius.` | Plain-English meaning of the column. |
+| 627 | `- name: avg_track_temp_c` | The column avg_track_temp_c. |
+| 628 | `description: Average track temperature in degrees Celsius.` | Plain-English meaning of the column. |
+| 629 | `- name: avg_wind_speed_ms` | The column avg_wind_speed_ms. |
+| 630 | `description: Average wind speed in metres per second.` | Plain-English meaning of the column. |
+| 631 | `- name: pit_stops` | The column pit_stops. |
+| 632 | `description: Total number of pit stops.` | Plain-English meaning of the column. |
+| 633 | `- name: median_pit_stop_seconds` | The column median_pit_stop_seconds. |
+| 634 | `description: Median pit lane time in seconds, ignoring stops over 60 seconds.` | Plain-English meaning of the column. |
+| 636 | `- name: rpt_teammate_head_to_head` | A model to document and test. |
+| 637 | `description: One row per driver and teammate pairing per season. How often the driver beat the teammate in qualifying and in the race.` | Plain-English summary of the whole table. |
+| 638 | `columns:` | Its columns. |
+| 639 | `- name: pairing_id` | The column pairing_id. |
+| 640 | `description: Unique key made of season, team, driver and teammate.` | Plain-English meaning of the column. |
+| 641 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 642 | `- name: season` | The column season. |
+| 643 | `description: Championship year.` | Plain-English meaning of the column. |
+| 644 | `- name: constructor_id` | The column constructor_id. |
+| 645 | `description: Which team the pair shared.` | Plain-English meaning of the column. |
+| 646 | `- name: driver_id` | The column driver_id. |
+| 647 | `description: The driver described.` | Plain-English meaning of the column. |
+| 648 | `- name: driver_name` | The column driver_name. |
+| 649 | `description: The driver name.` | Plain-English meaning of the column. |
+| 650 | `- name: teammate_id` | The column teammate_id. |
+| 651 | `description: The teammate.` | Plain-English meaning of the column. |
+| 652 | `- name: teammate_name` | The column teammate_name. |
+| 653 | `description: The teammate name.` | Plain-English meaning of the column. |
+| 654 | `- name: races_together` | The column races_together. |
+| 655 | `description: Number of races both drove for the team.` | Plain-English meaning of the column. |
+| 656 | `- name: qualifying_wins` | The column qualifying_wins. |
+| 657 | `description: Races in which the driver qualified ahead of the teammate.` | Plain-English meaning of the column. |
+| 658 | `- name: race_wins_vs_teammate` | The column race_wins_vs_teammate. |
+| 659 | `description: Races in which the driver finished ahead of the teammate by classified position.` | Plain-English meaning of the column. |
+| 660 | `- name: avg_qualifying_gap_seconds` | The column avg_qualifying_gap_seconds. |
+| 661 | `description: Average Q3 gap to the teammate in seconds. Negative means the driver was faster.` | Plain-English meaning of the column. |
+| 662 | `- name: avg_finish_advantage` | The column avg_finish_advantage. |
+| 663 | `description: Average number of places the driver finished ahead of the teammate. Positive means ahead.` | Plain-English meaning of the column. |
 
 ## 22. Singular test: assert_one_winner_per_race.sql
 
@@ -3911,7 +4158,1400 @@ Checks coverage: does every race in the warehouse have lap data? Written as a wa
 | 10 | `on races.race_id = laps.race_id` | Matches races to the races that have laps. |
 | 11 | `where laps.race_id is null` | Keeps only races with no match, in other words races with no lap data. Each one returned is a coverage gap worth documenting. |
 
-## 46. Terminal commands you have used
+## 46. Analysis model: int_tyre_degradation_by_stint.sql
+
+**File:** `dbt/models/intermediate/int_tyre_degradation_by_stint.sql`
+
+Estimates how much time a tyre loses every lap, separately for each stint. It uses a regression per stint instead of averaging pooled laps, because pooled averages mix different drivers and fuel loads and give misleading answers.
+
+```sql
+  1  with laps as (
+  2      select
+  3          race_id,
+  4          driver_id,
+  5          constructor_id,
+  6          circuit_id,
+  7          stint_number,
+  8          compound,
+  9          lap_number,
+ 10          tyre_age_laps,
+ 11          lap_time_seconds,
+ 12          lap_time_seconds
+ 13              + {{ var('fuel_effect_seconds_per_lap', 0.035) }} * lap_number as fuel_corrected_seconds
+ 14      from {{ ref('fct_laps') }}
+ 15      where is_clean_lap
+ 16        and tyre_age_laps is not null
+ 17        and stint_number is not null
+ 18  )
+ 19  
+ 20  select
+ 21      race_id || '-' || driver_id || '-' || stint_number     as stint_id,
+ 22      race_id,
+ 23      driver_id,
+ 24      constructor_id,
+ 25      circuit_id,
+ 26      stint_number,
+ 27      max(compound)                                          as compound,
+ 28      count(*)                                               as clean_laps,
+ 29      min(tyre_age_laps)                                     as first_tyre_age,
+ 30      max(tyre_age_laps)                                     as last_tyre_age,
+ 31      regr_slope(lap_time_seconds, tyre_age_laps)            as raw_slope_seconds_per_lap,
+ 32      regr_slope(fuel_corrected_seconds, tyre_age_laps)      as degradation_seconds_per_lap,
+ 33      regr_r2(fuel_corrected_seconds, tyre_age_laps)         as r_squared
+ 34  from laps
+ 35  group by race_id, driver_id, constructor_id, circuit_id, stint_number
+ 36  having count(*) >= 8
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with laps as (` | Start a CTE holding only the laps we trust. |
+| 2 | `select` | Select the columns we need. |
+| 3 | `race_id,` | Race, driver, team, circuit, stint and compound, which identify the stint. |
+| 4 | `driver_id,` | (continued) |
+| 5 | `constructor_id,` | (continued) |
+| 6 | `circuit_id,` | (continued) |
+| 7 | `stint_number,` | (continued) |
+| 8 | `compound,` | (continued) |
+| 9 | `lap_number,` | The lap number, the age of the tyres and the lap time. |
+| 10 | `tyre_age_laps,` | (continued) |
+| 11 | `lap_time_seconds,` | (continued) |
+| 12 | `lap_time_seconds` | The fuel-corrected lap time. Cars get lighter as fuel burns and gain about 0.035 s per lap from that, which hides tyre wear. Adding that amount back (times the lap number) puts every lap on the same fuel load. The 0.035 is a dbt variable set in dbt_project.yml, with 0.035 as a fallback. |
+| 13 | `+ {{ var('fuel_effect_seconds_per_lap', 0.035) }} * lap_number as fuel_corrected_seconds` | (continued) |
+| 14 | `from {{ ref('fct_laps') }}` | Reads the laps fact. |
+| 15 | `where is_clean_lap` | Keep only clean laps (no safety car, pit laps or deleted laps) with a known tyre age and stint. |
+| 16 | `and tyre_age_laps is not null` | (continued) |
+| 17 | `and stint_number is not null` | (continued) |
+| 18 | `)` | Ends the CTE. |
+| 20 | `select` | The main query. |
+| 21 | `race_id \|\| '-' \|\| driver_id \|\| '-' \|\| stint_number     as stint_id,` | A unique key for the stint. |
+| 22 | `race_id,` | Race, driver, team, circuit and stint number. |
+| 23 | `driver_id,` | (continued) |
+| 24 | `constructor_id,` | (continued) |
+| 25 | `circuit_id,` | (continued) |
+| 26 | `stint_number,` | (continued) |
+| 27 | `max(compound)                                          as compound,` | The compound. Every lap in a stint has the same one. |
+| 28 | `count(*)                                               as clean_laps,` | How many clean laps the regression is based on. |
+| 29 | `min(tyre_age_laps)                                     as first_tyre_age,` | The youngest and oldest tyre age in the stint. |
+| 30 | `max(tyre_age_laps)                                     as last_tyre_age,` | (continued) |
+| 31 | `regr_slope(lap_time_seconds, tyre_age_laps)            as raw_slope_seconds_per_lap,` | regr_slope(y, x) is the slope of the best-fit line of y against x. Here it is how many seconds the raw lap time changes per lap of tyre age. It is negative when fuel burn beats tyre wear. |
+| 32 | `regr_slope(fuel_corrected_seconds, tyre_age_laps)      as degradation_seconds_per_lap,` | The same slope after fuel correction. This is the tyre degradation in seconds per lap: positive means the tyre loses that much time every lap. Because tyre age rises by one every lap, the corrected slope equals the raw slope plus the fuel effect. |
+| 33 | `regr_r2(fuel_corrected_seconds, tyre_age_laps)         as r_squared` | regr_r2 says how well a straight line fits (0 to 1). A low value means a noisy stint (traffic, yellow flags), so the slope is less trustworthy. |
+| 34 | `from laps` | Reads from the CTE. |
+| 35 | `group by race_id, driver_id, constructor_id, circuit_id, stint_number` | One result row per stint. |
+| 36 | `having count(*) >= 8` | HAVING filters after grouping. We keep only stints with at least 8 clean laps, because a slope from a few points means little. |
+
+## 47. Analysis model: int_finish_status_class.sql
+
+**File:** `dbt/models/intermediate/int_finish_status_class.sql`
+
+Groups the dozens of free-text finish statuses into a few classes so that DNFs can be analysed by cause (mechanical versus incident).
+
+```sql
+  1  select
+  2      result_id,
+  3      finish_status,
+  4      case
+  5          when finish_status = 'Finished'
+  6              or finish_status like '+%'
+  7              or finish_status = 'Lapped' then 'finished'
+  8          when finish_status = 'Disqualified' then 'disqualified'
+  9          when finish_status in ('Did not start', 'Withdrew', 'Did not qualify', 'Excluded') then 'did_not_start'
+ 10          when finish_status in (
+ 11              'Accident', 'Collision', 'Collision damage', 'Spun off',
+ 12              'Damage', 'Debris', 'Puncture', 'Front wing', 'Rear wing'
+ 13          ) then 'incident'
+ 14          when finish_status in ('Retired', 'Illness', 'Driver unwell', 'Safety', 'Safety concerns') then 'other'
+ 15          else 'mechanical'
+ 16      end as finish_class
+ 17  from {{ ref('stg_results') }}
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `select` | The query. |
+| 2 | `result_id,` | The row key and the raw status text from the API. |
+| 3 | `finish_status,` | (continued) |
+| 4 | `case` | CASE sorts every status into a group. |
+| 5 | `when finish_status = 'Finished'` | Finished, lapped but classified (+1 Lap and so on) or Lapped all count as finishing the race. |
+| 6 | `or finish_status like '+%'` | (continued) |
+| 7 | `or finish_status = 'Lapped' then 'finished'` | (continued) |
+| 8 | `when finish_status = 'Disqualified' then 'disqualified'` | Disqualified. |
+| 9 | `when finish_status in ('Did not start', 'Withdrew', 'Did not qualify', 'Excluded') then 'did_not_start'` | Never started the race. |
+| 10 | `when finish_status in (` | Incident-type retirements: crashes, collisions, spins, damage, debris, punctures and broken wings (usually caused by contact). |
+| 11 | `'Accident', 'Collision', 'Collision damage', 'Spun off',` | (continued) |
+| 12 | `'Damage', 'Debris', 'Puncture', 'Front wing', 'Rear wing'` | (continued) |
+| 13 | `) then 'incident'` | (continued) |
+| 14 | `when finish_status in ('Retired', 'Illness', 'Driver unwell', 'Safety', 'Safety concerns') then 'other'` | Other reasons, such as illness or a plain Retired status. |
+| 15 | `else 'mechanical'` | Everything else (Engine, Gearbox, Hydraulics, Brakes and so on) is treated as a mechanical failure. Check this against your data before trusting it. |
+| 16 | `end as finish_class` | Ends the CASE and names the column. |
+| 17 | `from {{ ref('stg_results') }}` | Reads the staged results. |
+
+## 48. Analysis model: int_teammate_battles.sql
+
+**File:** `dbt/models/intermediate/int_teammate_battles.sql`
+
+Pairs every driver with their teammate in every race. Teammates drive the same car, so comparing them isolates driver skill from car quality. Introduces the self-join.
+
+```sql
+  1  with results as (
+  2      select
+  3          f.race_id,
+  4          f.driver_id,
+  5          f.constructor_id,
+  6          f.finish_position,
+  7          f.is_dnf,
+  8          races.season,
+  9          races.round
+ 10      from {{ ref('fct_race_results') }} as f
+ 11      inner join {{ ref('dim_race') }} as races on f.race_id = races.race_id
+ 12  ),
+ 13  
+ 14  quali as (
+ 15      select race_id, driver_id, qualifying_position, q3_seconds
+ 16      from {{ ref('fct_qualifying') }}
+ 17  ),
+ 18  
+ 19  joined as (
+ 20      select
+ 21          results.*,
+ 22          quali.qualifying_position,
+ 23          quali.q3_seconds
+ 24      from results
+ 25      left join quali
+ 26          on results.race_id = quali.race_id
+ 27          and results.driver_id = quali.driver_id
+ 28  )
+ 29  
+ 30  select
+ 31      a.race_id || '-' || a.driver_id || '-' || b.driver_id             as battle_id,
+ 32      a.race_id,
+ 33      a.season,
+ 34      a.round,
+ 35      a.constructor_id,
+ 36      a.driver_id,
+ 37      b.driver_id                                                       as teammate_id,
+ 38      a.qualifying_position,
+ 39      b.qualifying_position                                             as teammate_qualifying_position,
+ 40      a.finish_position,
+ 41      b.finish_position                                                 as teammate_finish_position,
+ 42      a.q3_seconds - b.q3_seconds                                       as qualifying_gap_seconds,
+ 43      a.qualifying_position < b.qualifying_position                     as beat_teammate_in_qualifying,
+ 44      a.finish_position < b.finish_position                             as beat_teammate_in_race,
+ 45      a.is_dnf,
+ 46      b.is_dnf                                                          as teammate_is_dnf
+ 47  from joined as a
+ 48  inner join joined as b
+ 49      on a.race_id = b.race_id
+ 50      and a.constructor_id = b.constructor_id
+ 51      and a.driver_id <> b.driver_id
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with results as (` | CTE of race results. |
+| 2 | `select` | Select columns. |
+| 3 | `f.race_id,` | Race, driver, team, finishing position and DNF flag, plus season and round. |
+| 4 | `f.driver_id,` | (continued) |
+| 5 | `f.constructor_id,` | (continued) |
+| 6 | `f.finish_position,` | (continued) |
+| 7 | `f.is_dnf,` | (continued) |
+| 8 | `races.season,` | (continued) |
+| 9 | `races.round` | (continued) |
+| 10 | `from {{ ref('fct_race_results') }} as f` | From the results fact. |
+| 11 | `inner join {{ ref('dim_race') }} as races on f.race_id = races.race_id` | Joins the race dimension for season and round. |
+| 12 | `),` | Ends the CTE. |
+| 14 | `quali as (` | Second CTE: qualifying. |
+| 15 | `select race_id, driver_id, qualifying_position, q3_seconds` | Qualifying position and Q3 time. |
+| 16 | `from {{ ref('fct_qualifying') }}` | From the qualifying fact. |
+| 17 | `),` | Ends the CTE. |
+| 19 | `joined as (` | Third CTE: results plus qualifying. |
+| 20 | `select` | Select columns. |
+| 21 | `results.*,` | All columns from results (results.* means every column of that CTE). |
+| 22 | `quali.qualifying_position,` | Add the qualifying position and Q3 time. |
+| 23 | `quali.q3_seconds` | (continued) |
+| 24 | `from results` | From results. |
+| 25 | `left join quali` | A left join on race and driver, so a driver with no qualifying row still appears. |
+| 26 | `on results.race_id = quali.race_id` | (continued) |
+| 27 | `and results.driver_id = quali.driver_id` | (continued) |
+| 28 | `)` | Ends the CTE. |
+| 30 | `select` | The main query. It joins the CTE called joined to itself. |
+| 31 | `a.race_id \|\| '-' \|\| a.driver_id \|\| '-' \|\| b.driver_id             as battle_id,` | A unique key for the pairing: race, driver and teammate. |
+| 32 | `a.race_id,` | The race, season, round, team and the driver (called a). |
+| 33 | `a.season,` | (continued) |
+| 34 | `a.round,` | (continued) |
+| 35 | `a.constructor_id,` | (continued) |
+| 36 | `a.driver_id,` | (continued) |
+| 37 | `b.driver_id                                                       as teammate_id,` | The teammate's driver id (called b). |
+| 38 | `a.qualifying_position,` | Both drivers' qualifying positions. |
+| 39 | `b.qualifying_position                                             as teammate_qualifying_position,` | (continued) |
+| 40 | `a.finish_position,` | Both drivers' finishing positions. |
+| 41 | `b.finish_position                                                 as teammate_finish_position,` | (continued) |
+| 42 | `a.q3_seconds - b.q3_seconds                                       as qualifying_gap_seconds,` | Gap in Q3 times. Negative means driver a was faster. Empty unless both reached Q3. |
+| 43 | `a.qualifying_position < b.qualifying_position                     as beat_teammate_in_qualifying,` | True when driver a out-qualified (or out-raced) the teammate. A comparison returns true, false or empty. |
+| 44 | `a.finish_position < b.finish_position                             as beat_teammate_in_race,` | (continued) |
+| 45 | `a.is_dnf,` | Whether each driver failed to finish. |
+| 46 | `b.is_dnf                                                          as teammate_is_dnf` | (continued) |
+| 47 | `from joined as a` | Table a: the driver we describe. |
+| 48 | `inner join joined as b` | A self-join: the same table again as b, for the teammate. |
+| 49 | `on a.race_id = b.race_id` | Match rows from the same race and the same team but a different driver (<> means not equal). Every driver is paired with their teammate. |
+| 50 | `and a.constructor_id = b.constructor_id` | (continued) |
+| 51 | `and a.driver_id <> b.driver_id` | (continued) |
+
+## 49. Tests for the intermediate models: intermediate/schema.yml
+
+**File:** `dbt/models/intermediate/schema.yml`
+
+Keys, descriptions and one accepted_values test, which proves the DNF classifier only produces the classes we expect.
+
+```yaml
+  1  version: 2
+  2  
+  3  models:
+  4    - name: int_tyre_degradation_by_stint
+  5      description: One row per driver per tyre stint with at least 8 clean laps. Estimated tyre degradation in seconds per lap after correcting for fuel burn.
+  6      columns:
+  7        - name: stint_id
+  8          description: Unique key made of race_id, driver_id and stint number.
+  9          tests: [unique, not_null]
+ 10        - name: race_id
+ 11          description: Which race.
+ 12        - name: driver_id
+ 13          description: Which driver.
+ 14        - name: constructor_id
+ 15          description: Which team.
+ 16        - name: circuit_id
+ 17          description: Which circuit.
+ 18        - name: stint_number
+ 19          description: Stint number within the race.
+ 20        - name: compound
+ 21          description: Tyre compound.
+ 22        - name: clean_laps
+ 23          description: Number of clean laps used.
+ 24        - name: first_tyre_age
+ 25          description: Tyre age on the first clean lap.
+ 26        - name: last_tyre_age
+ 27          description: Tyre age on the last clean lap.
+ 28        - name: raw_slope_seconds_per_lap
+ 29          description: Slope of lap time against tyre age with no fuel correction. Negative means the car got quicker despite tyre wear.
+ 30        - name: degradation_seconds_per_lap
+ 31          description: Fuel-corrected slope of lap time against tyre age. Positive means the tyre loses this many seconds every lap.
+ 32        - name: r_squared
+ 33          description: How well a straight line fits the stint, from 0 to 1. Low values mean a noisy stint.
+ 34  
+ 35    - name: int_finish_status_class
+ 36      description: One row per race result with the finish status grouped into a class such as finished, incident or mechanical.
+ 37      columns:
+ 38        - name: result_id
+ 39          description: Unique key of the race result.
+ 40          tests: [unique, not_null]
+ 41        - name: finish_status
+ 42          description: The raw finish status from the API.
+ 43        - name: finish_class
+ 44          description: Group the status belongs to.
+ 45          tests:
+ 46            - not_null
+ 47            - accepted_values:
+ 48                arguments:
+ 49                  values: [finished, disqualified, did_not_start, incident, other, mechanical]
+ 50  
+ 51    - name: int_teammate_battles
+ 52      description: One row per driver per teammate per race, with both drivers qualifying and finishing positions side by side.
+ 53      columns:
+ 54        - name: battle_id
+ 55          description: Unique key made of race_id, driver_id and teammate_id.
+ 56          tests: [unique, not_null]
+ 57        - name: race_id
+ 58          description: Which race.
+ 59        - name: season
+ 60          description: Championship year.
+ 61        - name: round
+ 62          description: Round number.
+ 63        - name: constructor_id
+ 64          description: The shared team.
+ 65        - name: driver_id
+ 66          description: The driver described.
+ 67        - name: teammate_id
+ 68          description: The teammate.
+ 69        - name: qualifying_position
+ 70          description: The driver qualifying position.
+ 71        - name: teammate_qualifying_position
+ 72          description: The teammate qualifying position.
+ 73        - name: finish_position
+ 74          description: The driver finishing position.
+ 75        - name: teammate_finish_position
+ 76          description: The teammate finishing position.
+ 77        - name: qualifying_gap_seconds
+ 78          description: Driver Q3 time minus teammate Q3 time. Negative means the driver was faster.
+ 79        - name: beat_teammate_in_qualifying
+ 80          description: True when the driver qualified ahead of the teammate.
+ 81        - name: beat_teammate_in_race
+ 82          description: True when the driver finished ahead of the teammate by classified position.
+ 83        - name: is_dnf
+ 84          description: True when the driver did not finish.
+ 85        - name: teammate_is_dnf
+ 86          description: True when the teammate did not finish.
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `version: 2` | dbt property-file format version. |
+| 3 | `models:` | Starts the list of models. |
+| 4 | `- name: int_tyre_degradation_by_stint` | A model to document and test. |
+| 5 | `description: One row per driver per tyre stint with at least 8 clean laps. Estimated tyre degradation in seconds per lap after correcting for fuel burn.` | Plain-English summary of the whole table. |
+| 6 | `columns:` | Its columns. |
+| 7 | `- name: stint_id` | The column stint_id. |
+| 8 | `description: Unique key made of race_id, driver_id and stint number.` | Plain-English meaning of the column. |
+| 9 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 10 | `- name: race_id` | The column race_id. |
+| 11 | `description: Which race.` | Plain-English meaning of the column. |
+| 12 | `- name: driver_id` | The column driver_id. |
+| 13 | `description: Which driver.` | Plain-English meaning of the column. |
+| 14 | `- name: constructor_id` | The column constructor_id. |
+| 15 | `description: Which team.` | Plain-English meaning of the column. |
+| 16 | `- name: circuit_id` | The column circuit_id. |
+| 17 | `description: Which circuit.` | Plain-English meaning of the column. |
+| 18 | `- name: stint_number` | The column stint_number. |
+| 19 | `description: Stint number within the race.` | Plain-English meaning of the column. |
+| 20 | `- name: compound` | The column compound. |
+| 21 | `description: Tyre compound.` | Plain-English meaning of the column. |
+| 22 | `- name: clean_laps` | The column clean_laps. |
+| 23 | `description: Number of clean laps used.` | Plain-English meaning of the column. |
+| 24 | `- name: first_tyre_age` | The column first_tyre_age. |
+| 25 | `description: Tyre age on the first clean lap.` | Plain-English meaning of the column. |
+| 26 | `- name: last_tyre_age` | The column last_tyre_age. |
+| 27 | `description: Tyre age on the last clean lap.` | Plain-English meaning of the column. |
+| 28 | `- name: raw_slope_seconds_per_lap` | The column raw_slope_seconds_per_lap. |
+| 29 | `description: Slope of lap time against tyre age with no fuel correction. Negative means the car got quicker despite tyre wear.` | Plain-English meaning of the column. |
+| 30 | `- name: degradation_seconds_per_lap` | The column degradation_seconds_per_lap. |
+| 31 | `description: Fuel-corrected slope of lap time against tyre age. Positive means the tyre loses this many seconds every lap.` | Plain-English meaning of the column. |
+| 32 | `- name: r_squared` | The column r_squared. |
+| 33 | `description: How well a straight line fits the stint, from 0 to 1. Low values mean a noisy stint.` | Plain-English meaning of the column. |
+| 35 | `- name: int_finish_status_class` | A model to document and test. |
+| 36 | `description: One row per race result with the finish status grouped into a class such as finished, incident or mechanical.` | Plain-English summary of the whole table. |
+| 37 | `columns:` | Its columns. |
+| 38 | `- name: result_id` | The column result_id. |
+| 39 | `description: Unique key of the race result.` | Plain-English meaning of the column. |
+| 40 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 41 | `- name: finish_status` | The column finish_status. |
+| 42 | `description: The raw finish status from the API.` | Plain-English meaning of the column. |
+| 43 | `- name: finish_class` | The column finish_class. |
+| 44 | `description: Group the status belongs to.` | Plain-English meaning of the column. |
+| 45 | `tests:` | A list of tests. |
+| 46 | `- not_null` | Must never be empty. |
+| 47 | `- accepted_values:` | Only the listed values are allowed. |
+| 48 | `arguments:` | The test's settings. |
+| 49 | `values: [finished, disqualified, did_not_start, incident, other, mechanical]` | The allowed values. |
+| 51 | `- name: int_teammate_battles` | A model to document and test. |
+| 52 | `description: One row per driver per teammate per race, with both drivers qualifying and finishing positions side by side.` | Plain-English summary of the whole table. |
+| 53 | `columns:` | Its columns. |
+| 54 | `- name: battle_id` | The column battle_id. |
+| 55 | `description: Unique key made of race_id, driver_id and teammate_id.` | Plain-English meaning of the column. |
+| 56 | `tests: [unique, not_null]` | The table's key: no duplicates and no blanks. |
+| 57 | `- name: race_id` | The column race_id. |
+| 58 | `description: Which race.` | Plain-English meaning of the column. |
+| 59 | `- name: season` | The column season. |
+| 60 | `description: Championship year.` | Plain-English meaning of the column. |
+| 61 | `- name: round` | The column round. |
+| 62 | `description: Round number.` | Plain-English meaning of the column. |
+| 63 | `- name: constructor_id` | The column constructor_id. |
+| 64 | `description: The shared team.` | Plain-English meaning of the column. |
+| 65 | `- name: driver_id` | The column driver_id. |
+| 66 | `description: The driver described.` | Plain-English meaning of the column. |
+| 67 | `- name: teammate_id` | The column teammate_id. |
+| 68 | `description: The teammate.` | Plain-English meaning of the column. |
+| 69 | `- name: qualifying_position` | The column qualifying_position. |
+| 70 | `description: The driver qualifying position.` | Plain-English meaning of the column. |
+| 71 | `- name: teammate_qualifying_position` | The column teammate_qualifying_position. |
+| 72 | `description: The teammate qualifying position.` | Plain-English meaning of the column. |
+| 73 | `- name: finish_position` | The column finish_position. |
+| 74 | `description: The driver finishing position.` | Plain-English meaning of the column. |
+| 75 | `- name: teammate_finish_position` | The column teammate_finish_position. |
+| 76 | `description: The teammate finishing position.` | Plain-English meaning of the column. |
+| 77 | `- name: qualifying_gap_seconds` | The column qualifying_gap_seconds. |
+| 78 | `description: Driver Q3 time minus teammate Q3 time. Negative means the driver was faster.` | Plain-English meaning of the column. |
+| 79 | `- name: beat_teammate_in_qualifying` | The column beat_teammate_in_qualifying. |
+| 80 | `description: True when the driver qualified ahead of the teammate.` | Plain-English meaning of the column. |
+| 81 | `- name: beat_teammate_in_race` | The column beat_teammate_in_race. |
+| 82 | `description: True when the driver finished ahead of the teammate by classified position.` | Plain-English meaning of the column. |
+| 83 | `- name: is_dnf` | The column is_dnf. |
+| 84 | `description: True when the driver did not finish.` | Plain-English meaning of the column. |
+| 85 | `- name: teammate_is_dnf` | The column teammate_is_dnf. |
+| 86 | `description: True when the teammate did not finish.` | Plain-English meaning of the column. |
+
+## 50. Report table: rpt_tyre_degradation_by_circuit.sql
+
+**File:** `dbt/models/marts/rpt_tyre_degradation_by_circuit.sql`
+
+Summarises the stint-level degradation per circuit, season and compound. This feeds the tyre dashboard.
+
+```sql
+  1  select
+  2      c.circuit_id || '-' || r.season || '-' || d.compound            as degradation_id,
+  3      c.circuit_id,
+  4      c.circuit_name,
+  5      r.season,
+  6      d.compound,
+  7      count(*)                                                        as stints,
+  8      round(median(d.degradation_seconds_per_lap), 3)                 as median_degradation_s_per_lap,
+  9      round(avg(d.degradation_seconds_per_lap), 3)                    as mean_degradation_s_per_lap,
+ 10      round(median(d.clean_laps), 0)                                  as median_clean_laps
+ 11  from {{ ref('int_tyre_degradation_by_stint') }} as d
+ 12  inner join {{ ref('dim_race') }} as r on d.race_id = r.race_id
+ 13  inner join {{ ref('dim_circuit') }} as c on d.circuit_id = c.circuit_id
+ 14  where d.compound in ('SOFT', 'MEDIUM', 'HARD')
+ 15  group by c.circuit_id, c.circuit_name, r.season, d.compound
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `select` | The query. |
+| 2 | `c.circuit_id \|\| '-' \|\| r.season \|\| '-' \|\| d.compound            as degradation_id,` | A unique key: circuit, season and compound. |
+| 3 | `c.circuit_id,` | Circuit id and name, the season and the compound. These are the grouping columns. |
+| 4 | `c.circuit_name,` | (continued) |
+| 5 | `r.season,` | (continued) |
+| 6 | `d.compound,` | (continued) |
+| 7 | `count(*)                                                        as stints,` | How many stints the numbers are based on. |
+| 8 | `round(median(d.degradation_seconds_per_lap), 3)                 as median_degradation_s_per_lap,` | The median degradation across stints. The median is robust to the odd noisy stint. |
+| 9 | `round(avg(d.degradation_seconds_per_lap), 3)                    as mean_degradation_s_per_lap,` | The mean degradation, for comparison. A big gap from the median signals outliers. |
+| 10 | `round(median(d.clean_laps), 0)                                  as median_clean_laps` | The typical stint length in clean laps. |
+| 11 | `from {{ ref('int_tyre_degradation_by_stint') }} as d` | Reads the stint-level degradation. |
+| 12 | `inner join {{ ref('dim_race') }} as r on d.race_id = r.race_id` | Adds the season. |
+| 13 | `inner join {{ ref('dim_circuit') }} as c on d.circuit_id = c.circuit_id` | Adds the circuit name. |
+| 14 | `where d.compound in ('SOFT', 'MEDIUM', 'HARD')` | Only the three dry compounds. Intermediates and wets run in different conditions. |
+| 15 | `group by c.circuit_id, c.circuit_name, r.season, d.compound` | One row per circuit, season and compound. |
+
+## 51. Report table: rpt_race_summary.sql
+
+**File:** `dbt/models/marts/rpt_race_summary.sql`
+
+One wide row per race gathering the headline facts from many other tables: winner, pole, safety cars, weather, pit stops and retirements. It is the table behind the race report dashboard, and an example of joining many CTEs.
+
+```sql
+  1  with races as (
+  2      select
+  3          race_id,
+  4          season,
+  5          round,
+  6          race_name,
+  7          race_date,
+  8          circuit_id,
+  9          circuit_name,
+ 10          country
+ 11      from {{ ref('stg_races') }}
+ 12  ),
+ 13  
+ 14  winners as (
+ 15      select
+ 16          res.race_id,
+ 17          drivers.full_name          as winner_name,
+ 18          teams.constructor_name     as winner_team,
+ 19          res.grid_position          as winner_grid_position
+ 20      from {{ ref('fct_race_results') }} as res
+ 21      inner join {{ ref('dim_driver') }} as drivers on res.driver_id = drivers.driver_id
+ 22      inner join {{ ref('dim_constructor') }} as teams on res.constructor_id = teams.constructor_id
+ 23      where res.is_win
+ 24  ),
+ 25  
+ 26  poles as (
+ 27      select
+ 28          q.race_id,
+ 29          drivers.full_name          as pole_sitter_name
+ 30      from {{ ref('fct_qualifying') }} as q
+ 31      inner join {{ ref('dim_driver') }} as drivers on q.driver_id = drivers.driver_id
+ 32      where q.qualifying_position = 1
+ 33  ),
+ 34  
+ 35  outcomes as (
+ 36      select
+ 37          race_id,
+ 38          count(*)                                   as entries,
+ 39          count(*) filter (where is_dnf)             as dnf_count
+ 40      from {{ ref('fct_race_results') }}
+ 41      group by race_id
+ 42  ),
+ 43  
+ 44  track as (
+ 45      select
+ 46          race_id,
+ 47          count(*) filter (where is_safety_car)                            as safety_car_periods,
+ 48          coalesce(sum(duration_seconds) filter (where is_safety_car), 0)  as safety_car_seconds,
+ 49          count(*) filter (where status_code = '6')                        as virtual_safety_car_periods,
+ 50          count(*) filter (where is_red_flag)                              as red_flag_periods
+ 51      from {{ ref('fct_track_status') }}
+ 52      group by race_id
+ 53  ),
+ 54  
+ 55  weather as (
+ 56      select
+ 57          race_id,
+ 58          bool_or(is_raining)                as had_rain,
+ 59          round(avg(air_temp_c), 1)          as avg_air_temp_c,
+ 60          round(avg(track_temp_c), 1)        as avg_track_temp_c,
+ 61          round(avg(wind_speed_ms), 1)       as avg_wind_speed_ms
+ 62      from {{ ref('fct_weather') }}
+ 63      group by race_id
+ 64  ),
+ 65  
+ 66  pits as (
+ 67      select
+ 68          race_id,
+ 69          count(*)                                                                  as pit_stops,
+ 70          round(median(duration_seconds) filter (where duration_seconds < 60), 2)   as median_pit_stop_seconds
+ 71      from {{ ref('fct_pit_stops') }}
+ 72      group by race_id
+ 73  ),
+ 74  
+ 75  laps as (
+ 76      select
+ 77          race_id,
+ 78          max(lap_number)                    as race_laps
+ 79      from {{ ref('fct_laps') }}
+ 80      group by race_id
+ 81  )
+ 82  
+ 83  select
+ 84      races.race_id,
+ 85      races.season,
+ 86      races.round,
+ 87      races.race_name,
+ 88      races.race_date,
+ 89      races.circuit_id,
+ 90      races.circuit_name,
+ 91      races.country,
+ 92      winners.winner_name,
+ 93      winners.winner_team,
+ 94      winners.winner_grid_position,
+ 95      poles.pole_sitter_name,
+ 96      winners.winner_name = poles.pole_sitter_name    as pole_won_race,
+ 97      outcomes.entries,
+ 98      outcomes.dnf_count,
+ 99      laps.race_laps,
+100      track.safety_car_periods,
+101      track.safety_car_seconds,
+102      track.virtual_safety_car_periods,
+103      track.red_flag_periods,
+104      weather.had_rain,
+105      weather.avg_air_temp_c,
+106      weather.avg_track_temp_c,
+107      weather.avg_wind_speed_ms,
+108      pits.pit_stops,
+109      pits.median_pit_stop_seconds
+110  from races
+111  left join winners on races.race_id = winners.race_id
+112  left join poles on races.race_id = poles.race_id
+113  left join outcomes on races.race_id = outcomes.race_id
+114  left join laps on races.race_id = laps.race_id
+115  left join track on races.race_id = track.race_id
+116  left join weather on races.race_id = weather.race_id
+117  left join pits on races.race_id = pits.race_id
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with races as (` | First CTE: one row per race. |
+| 2 | `select` | Select columns. |
+| 3 | `race_id,` | Race key, season, round, name, date and the circuit details. |
+| 4 | `season,` | (continued) |
+| 5 | `round,` | (continued) |
+| 6 | `race_name,` | (continued) |
+| 7 | `race_date,` | (continued) |
+| 8 | `circuit_id,` | (continued) |
+| 9 | `circuit_name,` | (continued) |
+| 10 | `country` | (continued) |
+| 11 | `from {{ ref('stg_races') }}` | From the staged races. |
+| 12 | `),` | Ends the CTE. |
+| 14 | `winners as (` | CTE: the winner of each race. |
+| 15 | `select` | Select. |
+| 16 | `res.race_id,` | The race. |
+| 17 | `drivers.full_name          as winner_name,` | The winner's name. |
+| 18 | `teams.constructor_name     as winner_team,` | The winner's team. |
+| 19 | `res.grid_position          as winner_grid_position` | Where the winner started on the grid. |
+| 20 | `from {{ ref('fct_race_results') }} as res` | From the results fact, alias res. |
+| 21 | `inner join {{ ref('dim_driver') }} as drivers on res.driver_id = drivers.driver_id` | Join the driver and constructor dimensions to get names. |
+| 22 | `inner join {{ ref('dim_constructor') }} as teams on res.constructor_id = teams.constructor_id` | (continued) |
+| 23 | `where res.is_win` | Only the winning row. |
+| 24 | `),` | Ends the CTE. |
+| 26 | `poles as (` | CTE: the pole sitter. |
+| 27 | `select` | Select. |
+| 28 | `q.race_id,` | The race. |
+| 29 | `drivers.full_name          as pole_sitter_name` | The pole sitter's name. |
+| 30 | `from {{ ref('fct_qualifying') }} as q` | From qualifying. |
+| 31 | `inner join {{ ref('dim_driver') }} as drivers on q.driver_id = drivers.driver_id` | Join the driver dimension for the name. |
+| 32 | `where q.qualifying_position = 1` | Only qualifying position 1. |
+| 33 | `),` | Ends the CTE. |
+| 35 | `outcomes as (` | CTE: how many entered and how many failed to finish. |
+| 36 | `select` | Select. |
+| 37 | `race_id,` | The race. |
+| 38 | `count(*)                                   as entries,` | Number of entries (rows) in the race. |
+| 39 | `count(*) filter (where is_dnf)             as dnf_count` | How many were DNFs. FILTER (where ...) counts only matching rows. |
+| 40 | `from {{ ref('fct_race_results') }}` | From results. |
+| 41 | `group by race_id` | One row per race. |
+| 42 | `),` | Ends the CTE. |
+| 44 | `track as (` | CTE: safety cars and red flags. |
+| 45 | `select` | Select. |
+| 46 | `race_id,` | The race. |
+| 47 | `count(*) filter (where is_safety_car)                            as safety_car_periods,` | Number of safety car periods. |
+| 48 | `coalesce(sum(duration_seconds) filter (where is_safety_car), 0)  as safety_car_seconds,` | Total seconds under the safety car. coalesce turns an empty sum into 0. |
+| 49 | `count(*) filter (where status_code = '6')                        as virtual_safety_car_periods,` | Number of virtual safety car periods (status code 6). |
+| 50 | `count(*) filter (where is_red_flag)                              as red_flag_periods` | Number of red flag periods. |
+| 51 | `from {{ ref('fct_track_status') }}` | From the track status fact. |
+| 52 | `group by race_id` | One row per race. |
+| 53 | `),` | Ends the CTE. |
+| 55 | `weather as (` | CTE: weather. |
+| 56 | `select` | Select. |
+| 57 | `race_id,` | The race. |
+| 58 | `bool_or(is_raining)                as had_rain,` | bool_or is true if any reading shows rain. |
+| 59 | `round(avg(air_temp_c), 1)          as avg_air_temp_c,` | Average air temperature, rounded to one decimal. |
+| 60 | `round(avg(track_temp_c), 1)        as avg_track_temp_c,` | Average track temperature. |
+| 61 | `round(avg(wind_speed_ms), 1)       as avg_wind_speed_ms` | Average wind speed. |
+| 62 | `from {{ ref('fct_weather') }}` | From the weather fact. |
+| 63 | `group by race_id` | One row per race. |
+| 64 | `),` | Ends the CTE. |
+| 66 | `pits as (` | CTE: pit stops. |
+| 67 | `select` | Select. |
+| 68 | `race_id,` | The race. |
+| 69 | `count(*)                                                                  as pit_stops,` | Total pit stops in the race. |
+| 70 | `round(median(duration_seconds) filter (where duration_seconds < 60), 2)   as median_pit_stop_seconds` | Median pit lane time, ignoring stops over 60 seconds (red-flag and penalty stops). |
+| 71 | `from {{ ref('fct_pit_stops') }}` | From the pit stop fact. |
+| 72 | `group by race_id` | One row per race. |
+| 73 | `),` | Ends the CTE. |
+| 75 | `laps as (` | CTE: race distance. |
+| 76 | `select` | Select. |
+| 77 | `race_id,` | The race. |
+| 78 | `max(lap_number)                    as race_laps` | The highest lap number is the number of laps raced. |
+| 79 | `from {{ ref('fct_laps') }}` | From the laps fact. |
+| 80 | `group by race_id` | One row per race. |
+| 81 | `)` | Ends the CTE. |
+| 83 | `select` | The main query. |
+| 84 | `races.race_id,` | The race identity columns. |
+| 85 | `races.season,` | (continued) |
+| 86 | `races.round,` | (continued) |
+| 87 | `races.race_name,` | (continued) |
+| 88 | `races.race_date,` | (continued) |
+| 89 | `races.circuit_id,` | (continued) |
+| 90 | `races.circuit_name,` | (continued) |
+| 91 | `races.country,` | (continued) |
+| 92 | `winners.winner_name,` | The winner, their team and their grid slot. |
+| 93 | `winners.winner_team,` | (continued) |
+| 94 | `winners.winner_grid_position,` | (continued) |
+| 95 | `poles.pole_sitter_name,` | The pole sitter. |
+| 96 | `winners.winner_name = poles.pole_sitter_name    as pole_won_race,` | True when the winner was also on pole. Empty if either is unknown. |
+| 97 | `outcomes.entries,` | Entries and DNFs. |
+| 98 | `outcomes.dnf_count,` | (continued) |
+| 99 | `laps.race_laps,` | Laps raced. |
+| 100 | `track.safety_car_periods,` | Safety car, virtual safety car and red flag counts, and time under the safety car. |
+| 101 | `track.safety_car_seconds,` | (continued) |
+| 102 | `track.virtual_safety_car_periods,` | (continued) |
+| 103 | `track.red_flag_periods,` | (continued) |
+| 104 | `weather.had_rain,` | Rain, and average temperatures and wind. |
+| 105 | `weather.avg_air_temp_c,` | (continued) |
+| 106 | `weather.avg_track_temp_c,` | (continued) |
+| 107 | `weather.avg_wind_speed_ms,` | (continued) |
+| 108 | `pits.pit_stops,` | Pit stop count and median pit lane time. |
+| 109 | `pits.median_pit_stop_seconds` | (continued) |
+| 110 | `from races` | Start from races, so every race appears even without lap or weather data. |
+| 111 | `left join winners on races.race_id = winners.race_id` | Left joins attach each CTE by race. A LEFT join keeps races that are missing from a CTE (such as the Italian GP 2018) with empty values. |
+| 112 | `left join poles on races.race_id = poles.race_id` | (continued) |
+| 113 | `left join outcomes on races.race_id = outcomes.race_id` | (continued) |
+| 114 | `left join laps on races.race_id = laps.race_id` | (continued) |
+| 115 | `left join track on races.race_id = track.race_id` | (continued) |
+| 116 | `left join weather on races.race_id = weather.race_id` | (continued) |
+| 117 | `left join pits on races.race_id = pits.race_id` | (continued) |
+
+## 52. Report table: rpt_teammate_head_to_head.sql
+
+**File:** `dbt/models/marts/rpt_teammate_head_to_head.sql`
+
+Season summary of each driver against each teammate.
+
+```sql
+  1  select
+  2      b.season || '-' || b.constructor_id || '-' || b.driver_id || '-' || b.teammate_id as pairing_id,
+  3      b.season,
+  4      b.constructor_id,
+  5      b.driver_id,
+  6      drivers.full_name                                                       as driver_name,
+  7      b.teammate_id,
+  8      mates.full_name                                                         as teammate_name,
+  9      count(*)                                                                as races_together,
+ 10      count(*) filter (where b.beat_teammate_in_qualifying)                   as qualifying_wins,
+ 11      count(*) filter (where b.beat_teammate_in_race)                         as race_wins_vs_teammate,
+ 12      round(avg(b.qualifying_gap_seconds), 3)                                 as avg_qualifying_gap_seconds,
+ 13      round(avg(b.teammate_finish_position - b.finish_position), 2)           as avg_finish_advantage
+ 14  from {{ ref('int_teammate_battles') }} as b
+ 15  inner join {{ ref('dim_driver') }} as drivers on b.driver_id = drivers.driver_id
+ 16  inner join {{ ref('dim_driver') }} as mates on b.teammate_id = mates.driver_id
+ 17  group by
+ 18      b.season,
+ 19      b.constructor_id,
+ 20      b.driver_id,
+ 21      drivers.full_name,
+ 22      b.teammate_id,
+ 23      mates.full_name
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `select` | The query. |
+| 2 | `b.season \|\| '-' \|\| b.constructor_id \|\| '-' \|\| b.driver_id \|\| '-' \|\| b.teammate_id as pairing_id,` | A unique key for the pairing: season, team, driver and teammate. |
+| 3 | `b.season,` | Season, team and driver. |
+| 4 | `b.constructor_id,` | (continued) |
+| 5 | `b.driver_id,` | (continued) |
+| 6 | `drivers.full_name                                                       as driver_name,` | The driver's name. |
+| 7 | `b.teammate_id,` | The teammate's id. |
+| 8 | `mates.full_name                                                         as teammate_name,` | The teammate's name. |
+| 9 | `count(*)                                                                as races_together,` | How many races the pair shared. |
+| 10 | `count(*) filter (where b.beat_teammate_in_qualifying)                   as qualifying_wins,` | In how many of them the driver out-qualified the teammate. |
+| 11 | `count(*) filter (where b.beat_teammate_in_race)                         as race_wins_vs_teammate,` | In how many the driver finished ahead (by classified position). |
+| 12 | `round(avg(b.qualifying_gap_seconds), 3)                                 as avg_qualifying_gap_seconds,` | The average Q3 gap in seconds (negative means the driver was faster). |
+| 13 | `round(avg(b.teammate_finish_position - b.finish_position), 2)           as avg_finish_advantage` | On average how many places ahead the driver finished (positive means ahead). |
+| 14 | `from {{ ref('int_teammate_battles') }} as b` | Reads the per-race battles. |
+| 15 | `inner join {{ ref('dim_driver') }} as drivers on b.driver_id = drivers.driver_id` | Join the driver dimension twice, once for the driver and once for the teammate, using different aliases. |
+| 16 | `inner join {{ ref('dim_driver') }} as mates on b.teammate_id = mates.driver_id` | (continued) |
+| 17 | `group by` | One row per pairing per season. |
+| 18 | `b.season,` | Every non-aggregated column must be listed in GROUP BY. |
+| 19 | `b.constructor_id,` | (continued) |
+| 20 | `b.driver_id,` | (continued) |
+| 21 | `drivers.full_name,` | (continued) |
+| 22 | `b.teammate_id,` | (continued) |
+| 23 | `mates.full_name` | (continued) |
+
+## 53. ML feature table: ml_pre_race_features.sql
+
+**File:** `dbt/models/ml/ml_pre_race_features.sql`
+
+One row per driver per race, ready for machine learning. The key design rule is that every feature must be known at prediction time. Form features are built with window frames that end one row before the current race, so the future cannot leak in. Targets are included for convenience but are never used as inputs.
+
+```sql
+  1  with results as (
+  2      select
+  3          res.result_id,
+  4          res.race_id,
+  5          res.driver_id,
+  6          res.constructor_id,
+  7          res.circuit_id,
+  8          res.grid_position,
+  9          res.finish_position,
+ 10          res.points,
+ 11          res.positions_gained,
+ 12          res.is_win,
+ 13          res.is_podium,
+ 14          res.is_points_finish,
+ 15          res.is_dnf,
+ 16          races.season,
+ 17          races.round,
+ 18          races.race_date
+ 19      from {{ ref('fct_race_results') }} as res
+ 20      inner join {{ ref('dim_race') }} as races on res.race_id = races.race_id
+ 21  ),
+ 22  
+ 23  quali as (
+ 24      select race_id, driver_id, qualifying_position, gap_to_pole_seconds, reached_q3
+ 25      from {{ ref('fct_qualifying') }}
+ 26  ),
+ 27  
+ 28  status_class as (
+ 29      select result_id, finish_class
+ 30      from {{ ref('int_finish_status_class') }}
+ 31  ),
+ 32  
+ 33  race_weather as (
+ 34      select
+ 35          race_id,
+ 36          bool_or(is_raining)       as race_had_rain,
+ 37          avg(track_temp_c)         as race_avg_track_temp_c,
+ 38          avg(air_temp_c)           as race_avg_air_temp_c,
+ 39          avg(wind_speed_ms)        as race_avg_wind_speed_ms,
+ 40          avg(humidity_pct)         as race_avg_humidity_pct
+ 41      from {{ ref('fct_weather') }}
+ 42      group by race_id
+ 43  ),
+ 44  
+ 45  start_tyres as (
+ 46      select
+ 47          race_id,
+ 48          driver_id,
+ 49          max(compound)             as start_compound,
+ 50          max(tyre_age_laps)        as start_tyre_age_laps
+ 51      from {{ ref('fct_laps') }}
+ 52      where lap_number = 1
+ 53      group by race_id, driver_id
+ 54  ),
+ 55  
+ 56  standings as (
+ 57      select
+ 58          race_id,
+ 59          driver_id,
+ 60          coalesce(lag(points) over (
+ 61              partition by driver_id, season order by round
+ 62          ), 0)                                                       as championship_points_before_race,
+ 63          lag(championship_position) over (
+ 64              partition by driver_id, season order by round
+ 65          )                                                           as championship_position_before_race
+ 66      from {{ ref('fct_driver_standings') }}
+ 67  ),
+ 68  
+ 69  driver_form as (
+ 70      select
+ 71          result_id,
+ 72          avg(finish_position) over (
+ 73              partition by driver_id order by race_id
+ 74              rows between 5 preceding and 1 preceding
+ 75          ) as driver_avg_finish_last5,
+ 76          avg(points) over (
+ 77              partition by driver_id order by race_id
+ 78              rows between 5 preceding and 1 preceding
+ 79          ) as driver_avg_points_last5,
+ 80          avg(case when is_dnf then 1.0 else 0.0 end) over (
+ 81              partition by driver_id order by race_id
+ 82              rows between 10 preceding and 1 preceding
+ 83          ) as driver_dnf_rate_last10,
+ 84          avg(finish_position) over (
+ 85              partition by driver_id, circuit_id order by race_id
+ 86              rows between unbounded preceding and 1 preceding
+ 87          ) as driver_avg_finish_at_circuit_history
+ 88      from results
+ 89  ),
+ 90  
+ 91  team_race as (
+ 92      select
+ 93          race_id,
+ 94          constructor_id,
+ 95          avg(points)                                   as team_avg_points,
+ 96          avg(case when is_dnf then 1.0 else 0.0 end)   as team_dnf_rate
+ 97      from results
+ 98      group by race_id, constructor_id
+ 99  ),
+100  
+101  team_form as (
+102      select
+103          race_id,
+104          constructor_id,
+105          avg(team_avg_points) over (
+106              partition by constructor_id order by race_id
+107              rows between 5 preceding and 1 preceding
+108          ) as team_avg_points_last5,
+109          avg(team_dnf_rate) over (
+110              partition by constructor_id order by race_id
+111              rows between 10 preceding and 1 preceding
+112          ) as team_dnf_rate_last10
+113      from team_race
+114  ),
+115  
+116  circuit_race as (
+117      select
+118          race_id,
+119          circuit_id,
+120          avg(case when is_dnf then 1.0 else 0.0 end)   as circuit_dnf_rate,
+121          avg(positions_gained)                         as circuit_avg_positions_gained
+122      from results
+123      group by race_id, circuit_id
+124  ),
+125  
+126  circuit_history as (
+127      select
+128          race_id,
+129          circuit_id,
+130          avg(circuit_dnf_rate) over (
+131              partition by circuit_id order by race_id
+132              rows between unbounded preceding and 1 preceding
+133          ) as circuit_dnf_rate_history,
+134          avg(circuit_avg_positions_gained) over (
+135              partition by circuit_id order by race_id
+136              rows between unbounded preceding and 1 preceding
+137          ) as circuit_positions_gained_history
+138      from circuit_race
+139  )
+140  
+141  select
+142      r.result_id,
+143      r.race_id,
+144      r.driver_id,
+145      r.constructor_id,
+146      r.circuit_id,
+147      r.season,
+148      r.round,
+149      r.race_date,
+150      r.finish_position,
+151      r.points,
+152      r.is_win,
+153      r.is_podium,
+154      r.is_points_finish,
+155      r.is_dnf,
+156      coalesce(sc.finish_class, 'unknown')                  as finish_class,
+157      coalesce(sc.finish_class = 'mechanical', false)       as is_dnf_mechanical,
+158      coalesce(sc.finish_class = 'incident', false)         as is_dnf_incident,
+159      r.grid_position,
+160      r.grid_position = 0                                   as is_pit_lane_start,
+161      q.qualifying_position,
+162      q.gap_to_pole_seconds,
+163      q.reached_q3,
+164      st.start_compound,
+165      st.start_tyre_age_laps,
+166      s.championship_points_before_race,
+167      s.championship_position_before_race,
+168      df.driver_avg_finish_last5,
+169      df.driver_avg_points_last5,
+170      df.driver_dnf_rate_last10,
+171      df.driver_avg_finish_at_circuit_history,
+172      tf.team_avg_points_last5,
+173      tf.team_dnf_rate_last10,
+174      ch.circuit_dnf_rate_history,
+175      ch.circuit_positions_gained_history,
+176      w.race_had_rain,
+177      w.race_avg_track_temp_c,
+178      w.race_avg_air_temp_c,
+179      w.race_avg_wind_speed_ms,
+180      w.race_avg_humidity_pct,
+181      r.season >= 2022                                      as is_ground_effect_era
+182  from results as r
+183  left join quali as q
+184      on r.race_id = q.race_id and r.driver_id = q.driver_id
+185  left join status_class as sc
+186      on r.result_id = sc.result_id
+187  left join race_weather as w
+188      on r.race_id = w.race_id
+189  left join start_tyres as st
+190      on r.race_id = st.race_id and r.driver_id = st.driver_id
+191  left join standings as s
+192      on r.race_id = s.race_id and r.driver_id = s.driver_id
+193  left join driver_form as df
+194      on r.result_id = df.result_id
+195  left join team_form as tf
+196      on r.race_id = tf.race_id and r.constructor_id = tf.constructor_id
+197  left join circuit_history as ch
+198      on r.race_id = ch.race_id and r.circuit_id = ch.circuit_id
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `with results as (` | CTE: results with the race date. |
+| 2 | `select` | Select. |
+| 3 | `res.result_id,` | Row and race keys. |
+| 4 | `res.race_id,` | (continued) |
+| 5 | `res.driver_id,` | (continued) |
+| 6 | `res.constructor_id,` | (continued) |
+| 7 | `res.circuit_id,` | (continued) |
+| 8 | `res.grid_position,` | Grid position and outcome numbers (used for history, and as targets). |
+| 9 | `res.finish_position,` | (continued) |
+| 10 | `res.points,` | (continued) |
+| 11 | `res.positions_gained,` | (continued) |
+| 12 | `res.is_win,` | Outcome flags: win, podium, points and DNF. |
+| 13 | `res.is_podium,` | (continued) |
+| 14 | `res.is_points_finish,` | (continued) |
+| 15 | `res.is_dnf,` | (continued) |
+| 16 | `races.season,` | Season, round and date from the race dimension. |
+| 17 | `races.round,` | (continued) |
+| 18 | `races.race_date` | (continued) |
+| 19 | `from {{ ref('fct_race_results') }} as res` | From the results fact. |
+| 20 | `inner join {{ ref('dim_race') }} as races on res.race_id = races.race_id` | Join the race dimension. |
+| 21 | `),` | Ends the CTE. |
+| 23 | `quali as (` | CTE: qualifying. |
+| 24 | `select race_id, driver_id, qualifying_position, gap_to_pole_seconds, reached_q3` | Qualifying position, gap to pole and whether the driver reached Q3. All known before the race. |
+| 25 | `from {{ ref('fct_qualifying') }}` | From qualifying. |
+| 26 | `),` | Ends the CTE. |
+| 28 | `status_class as (` | CTE: finish class. |
+| 29 | `select result_id, finish_class` | The result key and the class (finished, incident, mechanical...). |
+| 30 | `from {{ ref('int_finish_status_class') }}` | From the class model. |
+| 31 | `),` | Ends the CTE. |
+| 33 | `race_weather as (` | CTE: race weather. |
+| 34 | `select` | Select. |
+| 35 | `race_id,` | The race. |
+| 36 | `bool_or(is_raining)       as race_had_rain,` | Whether it rained, and average track temperature, air temperature, wind and humidity during the race. These are what actually happened, so they stand in for a weather forecast. A real forecast would be less precise. |
+| 37 | `avg(track_temp_c)         as race_avg_track_temp_c,` | (continued) |
+| 38 | `avg(air_temp_c)           as race_avg_air_temp_c,` | (continued) |
+| 39 | `avg(wind_speed_ms)        as race_avg_wind_speed_ms,` | (continued) |
+| 40 | `avg(humidity_pct)         as race_avg_humidity_pct` | (continued) |
+| 41 | `from {{ ref('fct_weather') }}` | From the weather fact. |
+| 42 | `group by race_id` | One row per race. |
+| 43 | `),` | Ends the CTE. |
+| 45 | `start_tyres as (` | CTE: starting tyres. |
+| 46 | `select` | Select. |
+| 47 | `race_id,` | Race and driver. |
+| 48 | `driver_id,` | (continued) |
+| 49 | `max(compound)             as start_compound,` | The compound and tyre age on lap 1. Known at the start of the race, but not before qualifying. |
+| 50 | `max(tyre_age_laps)        as start_tyre_age_laps` | (continued) |
+| 51 | `from {{ ref('fct_laps') }}` | From laps. |
+| 52 | `where lap_number = 1` | Only the first lap. |
+| 53 | `group by race_id, driver_id` | One row per driver per race. |
+| 54 | `),` | Ends the CTE. |
+| 56 | `standings as (` | CTE: the championship situation before the race. |
+| 57 | `select` | Select. |
+| 58 | `race_id,` | Race and driver. |
+| 59 | `driver_id,` | (continued) |
+| 60 | `coalesce(lag(points) over (` | Points before this race. lag() looks at the PREVIOUS round's standings, which is what was known before the race. coalesce gives 0 for the first race. |
+| 61 | `partition by driver_id, season order by round` | (continued) |
+| 62 | `), 0)                                                       as championship_points_before_race,` | (continued) |
+| 63 | `lag(championship_position) over (` | Championship position before the race, the same way. |
+| 64 | `partition by driver_id, season order by round` | (continued) |
+| 65 | `)                                                           as championship_position_before_race` | (continued) |
+| 66 | `from {{ ref('fct_driver_standings') }}` | From the standings fact. |
+| 67 | `),` | Ends the CTE. |
+| 69 | `driver_form as (` | CTE: driver form from earlier races only. |
+| 70 | `select` | Select. |
+| 71 | `result_id,` | The result key. |
+| 72 | `avg(finish_position) over (` | Average finishing position over the previous 5 races. The window frame 'rows between 5 preceding and 1 preceding' deliberately stops one row BEFORE the current race, so this race's result can never leak into its own feature. |
+| 73 | `partition by driver_id order by race_id` | (continued) |
+| 74 | `rows between 5 preceding and 1 preceding` | (continued) |
+| 75 | `) as driver_avg_finish_last5,` | (continued) |
+| 76 | `avg(points) over (` | Average points over the previous 5 races. |
+| 77 | `partition by driver_id order by race_id` | (continued) |
+| 78 | `rows between 5 preceding and 1 preceding` | (continued) |
+| 79 | `) as driver_avg_points_last5,` | (continued) |
+| 80 | `avg(case when is_dnf then 1.0 else 0.0 end) over (` | Share of the previous 10 races that ended in a DNF. |
+| 81 | `partition by driver_id order by race_id` | (continued) |
+| 82 | `rows between 10 preceding and 1 preceding` | (continued) |
+| 83 | `) as driver_dnf_rate_last10,` | (continued) |
+| 84 | `avg(finish_position) over (` | Average finish at this same circuit over all earlier visits. |
+| 85 | `partition by driver_id, circuit_id order by race_id` | (continued) |
+| 86 | `rows between unbounded preceding and 1 preceding` | (continued) |
+| 87 | `) as driver_avg_finish_at_circuit_history` | (continued) |
+| 88 | `from results` | From results. |
+| 89 | `),` | Ends the CTE. |
+| 91 | `team_race as (` | CTE: team results per race. |
+| 92 | `select` | Select. |
+| 93 | `race_id,` | Race and team. |
+| 94 | `constructor_id,` | (continued) |
+| 95 | `avg(points)                                   as team_avg_points,` | Average points per driver for the team in that race. |
+| 96 | `avg(case when is_dnf then 1.0 else 0.0 end)   as team_dnf_rate` | Share of the team's cars that did not finish. |
+| 97 | `from results` | From results. |
+| 98 | `group by race_id, constructor_id` | One row per team per race. |
+| 99 | `),` | Ends the CTE. |
+| 101 | `team_form as (` | CTE: team form from earlier races only. |
+| 102 | `select` | Select. |
+| 103 | `race_id,` | Race and team. |
+| 104 | `constructor_id,` | (continued) |
+| 105 | `avg(team_avg_points) over (` | Team average points over the previous 5 races, again excluding the current race. |
+| 106 | `partition by constructor_id order by race_id` | (continued) |
+| 107 | `rows between 5 preceding and 1 preceding` | (continued) |
+| 108 | `) as team_avg_points_last5,` | (continued) |
+| 109 | `avg(team_dnf_rate) over (` | Team DNF rate over the previous 10 races (a reliability measure). |
+| 110 | `partition by constructor_id order by race_id` | (continued) |
+| 111 | `rows between 10 preceding and 1 preceding` | (continued) |
+| 112 | `) as team_dnf_rate_last10` | (continued) |
+| 113 | `from team_race` | From the per-race team table. |
+| 114 | `),` | Ends the CTE. |
+| 116 | `circuit_race as (` | CTE: circuit per race. |
+| 117 | `select` | Select. |
+| 118 | `race_id,` | Race and circuit. |
+| 119 | `circuit_id,` | (continued) |
+| 120 | `avg(case when is_dnf then 1.0 else 0.0 end)   as circuit_dnf_rate,` | DNF rate in that race. |
+| 121 | `avg(positions_gained)                         as circuit_avg_positions_gained` | Average places gained from start to finish, a proxy for how easy overtaking is. |
+| 122 | `from results` | From results. |
+| 123 | `group by race_id, circuit_id` | One row per race. |
+| 124 | `),` | Ends the CTE. |
+| 126 | `circuit_history as (` | CTE: circuit history from earlier visits only. |
+| 127 | `select` | Select. |
+| 128 | `race_id,` | Race and circuit. |
+| 129 | `circuit_id,` | (continued) |
+| 130 | `avg(circuit_dnf_rate) over (` | Average DNF rate at this circuit across all earlier races. 'unbounded preceding' means since the start of the data. |
+| 131 | `partition by circuit_id order by race_id` | (continued) |
+| 132 | `rows between unbounded preceding and 1 preceding` | (continued) |
+| 133 | `) as circuit_dnf_rate_history,` | (continued) |
+| 134 | `avg(circuit_avg_positions_gained) over (` | Average places gained at this circuit in earlier races. |
+| 135 | `partition by circuit_id order by race_id` | (continued) |
+| 136 | `rows between unbounded preceding and 1 preceding` | (continued) |
+| 137 | `) as circuit_positions_gained_history` | (continued) |
+| 138 | `from circuit_race` | From the per-race circuit table. |
+| 139 | `)` | Ends the CTE. |
+| 141 | `select` | The main query: one row per driver per race. |
+| 142 | `r.result_id,` | Identity and key columns. |
+| 143 | `r.race_id,` | (continued) |
+| 144 | `r.driver_id,` | (continued) |
+| 145 | `r.constructor_id,` | (continued) |
+| 146 | `r.circuit_id,` | (continued) |
+| 147 | `r.season,` | Season, round and date. Rows can be ordered by time, which time-based train and test splits need. |
+| 148 | `r.round,` | (continued) |
+| 149 | `r.race_date,` | (continued) |
+| 150 | `r.finish_position,` | Targets: finishing position, points and the win, podium, points and DNF flags. These are what the models predict. They must NOT be used as inputs. |
+| 151 | `r.points,` | (continued) |
+| 152 | `r.is_win,` | (continued) |
+| 153 | `r.is_podium,` | (continued) |
+| 154 | `r.is_points_finish,` | (continued) |
+| 155 | `r.is_dnf,` | (continued) |
+| 156 | `coalesce(sc.finish_class, 'unknown')                  as finish_class,` | The DNF class (finished, incident, mechanical...) and flags for mechanical and incident DNFs. |
+| 157 | `coalesce(sc.finish_class = 'mechanical', false)       as is_dnf_mechanical,` | (continued) |
+| 158 | `coalesce(sc.finish_class = 'incident', false)         as is_dnf_incident,` | (continued) |
+| 159 | `r.grid_position,` | Grid position and whether the driver started from the pit lane (grid 0). |
+| 160 | `r.grid_position = 0                                   as is_pit_lane_start,` | (continued) |
+| 161 | `q.qualifying_position,` | Qualifying position, gap to pole and whether Q3 was reached. |
+| 162 | `q.gap_to_pole_seconds,` | (continued) |
+| 163 | `q.reached_q3,` | (continued) |
+| 164 | `st.start_compound,` | Starting tyre compound and age. |
+| 165 | `st.start_tyre_age_laps,` | (continued) |
+| 166 | `s.championship_points_before_race,` | Championship points and position before the race. |
+| 167 | `s.championship_position_before_race,` | (continued) |
+| 168 | `df.driver_avg_finish_last5,` | Driver form features. |
+| 169 | `df.driver_avg_points_last5,` | (continued) |
+| 170 | `df.driver_dnf_rate_last10,` | (continued) |
+| 171 | `df.driver_avg_finish_at_circuit_history,` | (continued) |
+| 172 | `tf.team_avg_points_last5,` | Team form features. |
+| 173 | `tf.team_dnf_rate_last10,` | (continued) |
+| 174 | `ch.circuit_dnf_rate_history,` | Circuit history features. |
+| 175 | `ch.circuit_positions_gained_history,` | (continued) |
+| 176 | `w.race_had_rain,` | Race weather features. These assume a perfect forecast. |
+| 177 | `w.race_avg_track_temp_c,` | (continued) |
+| 178 | `w.race_avg_air_temp_c,` | (continued) |
+| 179 | `w.race_avg_wind_speed_ms,` | (continued) |
+| 180 | `w.race_avg_humidity_pct,` | (continued) |
+| 181 | `r.season >= 2022                                      as is_ground_effect_era` | A flag for the 2022 regulation change, which altered how fast and how reliable the cars are. |
+| 182 | `from results as r` | Starts from the results. |
+| 183 | `left join quali as q` | Eight left joins, each attaching one CTE by race and driver, race and team, or race and circuit. LEFT joins keep every driver-race even when a source is missing. |
+| 184 | `on r.race_id = q.race_id and r.driver_id = q.driver_id` | (continued) |
+| 185 | `left join status_class as sc` | (continued) |
+| 186 | `on r.result_id = sc.result_id` | (continued) |
+| 187 | `left join race_weather as w` | (continued) |
+| 188 | `on r.race_id = w.race_id` | (continued) |
+| 189 | `left join start_tyres as st` | (continued) |
+| 190 | `on r.race_id = st.race_id and r.driver_id = st.driver_id` | (continued) |
+| 191 | `left join standings as s` | (continued) |
+| 192 | `on r.race_id = s.race_id and r.driver_id = s.driver_id` | (continued) |
+| 193 | `left join driver_form as df` | (continued) |
+| 194 | `on r.result_id = df.result_id` | (continued) |
+| 195 | `left join team_form as tf` | (continued) |
+| 196 | `on r.race_id = tf.race_id and r.constructor_id = tf.constructor_id` | (continued) |
+| 197 | `left join circuit_history as ch` | (continued) |
+| 198 | `on r.race_id = ch.race_id and r.circuit_id = ch.circuit_id` | (continued) |
+
+## 54. ML feature table tests: ml/schema.yml
+
+**File:** `dbt/models/ml/schema.yml`
+
+Documents every feature, marking which columns are targets. The descriptions double as the data dictionary for the modelling code.
+
+```yaml
+  1  version: 2
+  2  
+  3  models:
+  4    - name: ml_pre_race_features
+  5      description: One row per driver per race for machine learning. Features that were known before or at the start of the race, plus the targets to predict. Form features use earlier races only.
+  6      columns:
+  7        - name: result_id
+  8          description: Unique key of the race result. Joins to fct_race_results.
+  9          tests:
+ 10            - unique
+ 11            - not_null
+ 12            - relationships:
+ 13                arguments:
+ 14                  to: ref('fct_race_results')
+ 15                  field: result_id
+ 16        - name: race_id
+ 17          description: Which race.
+ 18        - name: driver_id
+ 19          description: Which driver.
+ 20        - name: constructor_id
+ 21          description: Which team.
+ 22        - name: circuit_id
+ 23          description: Which circuit.
+ 24        - name: season
+ 25          description: Championship year.
+ 26        - name: round
+ 27          description: Round number.
+ 28        - name: race_date
+ 29          description: Date of the race. Used to split data into train and test sets by time.
+ 30        - name: finish_position
+ 31          description: TARGET. Classified finishing position.
+ 32        - name: points
+ 33          description: TARGET. Points scored.
+ 34        - name: is_win
+ 35          description: TARGET. True when the driver won.
+ 36        - name: is_podium
+ 37          description: TARGET. True when the driver finished in the top three.
+ 38          tests: [not_null]
+ 39        - name: is_points_finish
+ 40          description: TARGET. True when the driver scored points.
+ 41        - name: is_dnf
+ 42          description: TARGET. True when the driver did not finish.
+ 43          tests: [not_null]
+ 44        - name: finish_class
+ 45          description: Class of the finish status, such as finished, incident or mechanical. Not to be used as an input.
+ 46        - name: is_dnf_mechanical
+ 47          description: TARGET. True for a mechanical failure.
+ 48        - name: is_dnf_incident
+ 49          description: TARGET. True for an incident retirement such as a crash or collision.
+ 50        - name: grid_position
+ 51          description: Starting grid position. 0 means a pit lane start.
+ 52        - name: is_pit_lane_start
+ 53          description: True when the driver started from the pit lane.
+ 54        - name: qualifying_position
+ 55          description: Position achieved in qualifying.
+ 56        - name: gap_to_pole_seconds
+ 57          description: Q3 gap to pole in seconds. Empty if the driver did not reach Q3.
+ 58        - name: reached_q3
+ 59          description: True when the driver reached Q3.
+ 60        - name: start_compound
+ 61          description: Tyre compound on lap 1. Known at the start of the race.
+ 62        - name: start_tyre_age_laps
+ 63          description: Age of the starting tyre set in laps. Above 1 means used tyres.
+ 64        - name: championship_points_before_race
+ 65          description: Driver championship points before this race.
+ 66        - name: championship_position_before_race
+ 67          description: Driver championship position before this race.
+ 68        - name: driver_avg_finish_last5
+ 69          description: Driver average finishing position over the previous 5 races. Empty for early races.
+ 70        - name: driver_avg_points_last5
+ 71          description: Driver average points over the previous 5 races.
+ 72        - name: driver_dnf_rate_last10
+ 73          description: Share of the driver previous 10 races that ended in a DNF.
+ 74        - name: driver_avg_finish_at_circuit_history
+ 75          description: Driver average finishing position at this circuit in earlier seasons.
+ 76        - name: team_avg_points_last5
+ 77          description: Team average points per driver over the previous 5 races.
+ 78        - name: team_dnf_rate_last10
+ 79          description: Share of the team cars that did not finish in the previous 10 races.
+ 80        - name: circuit_dnf_rate_history
+ 81          description: Average DNF rate at this circuit in earlier seasons.
+ 82        - name: circuit_positions_gained_history
+ 83          description: Average places gained from start to finish at this circuit in earlier seasons.
+ 84        - name: race_had_rain
+ 85          description: True when rain was recorded during the race. Stands in for a forecast.
+ 86        - name: race_avg_track_temp_c
+ 87          description: Average track temperature during the race in degrees Celsius.
+ 88        - name: race_avg_air_temp_c
+ 89          description: Average air temperature during the race in degrees Celsius.
+ 90        - name: race_avg_wind_speed_ms
+ 91          description: Average wind speed during the race in metres per second.
+ 92        - name: race_avg_humidity_pct
+ 93          description: Average relative humidity during the race in percent.
+ 94        - name: is_ground_effect_era
+ 95          description: True for seasons from 2022, after the regulation change.
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `version: 2` | dbt property-file format version. |
+| 3 | `models:` | Starts the list of models. |
+| 4 | `- name: ml_pre_race_features` | A model to document and test. |
+| 5 | `description: One row per driver per race for machine learning. Features that were known before or at the start of the race, plus the targets to predict. Form features use earlier races only.` | Plain-English summary of the whole table. |
+| 6 | `columns:` | Its columns. |
+| 7 | `- name: result_id` | The column result_id. |
+| 8 | `description: Unique key of the race result. Joins to fct_race_results.` | Plain-English meaning of the column. |
+| 9 | `tests:` | A list of tests. |
+| 10 | `- unique` | No duplicates. |
+| 11 | `- not_null` | No blanks. |
+| 12 | `- relationships:` | Every value must exist in the parent table. |
+| 13 | `arguments:` | The test's settings. |
+| 14 | `to: ref('fct_race_results')` | The parent model. |
+| 15 | `field: result_id` | The matching parent column. |
+| 16 | `- name: race_id` | The column race_id. |
+| 17 | `description: Which race.` | Plain-English meaning of the column. |
+| 18 | `- name: driver_id` | The column driver_id. |
+| 19 | `description: Which driver.` | Plain-English meaning of the column. |
+| 20 | `- name: constructor_id` | The column constructor_id. |
+| 21 | `description: Which team.` | Plain-English meaning of the column. |
+| 22 | `- name: circuit_id` | The column circuit_id. |
+| 23 | `description: Which circuit.` | Plain-English meaning of the column. |
+| 24 | `- name: season` | The column season. |
+| 25 | `description: Championship year.` | Plain-English meaning of the column. |
+| 26 | `- name: round` | The column round. |
+| 27 | `description: Round number.` | Plain-English meaning of the column. |
+| 28 | `- name: race_date` | The column race_date. |
+| 29 | `description: Date of the race. Used to split data into train and test sets by time.` | Plain-English meaning of the column. |
+| 30 | `- name: finish_position` | The column finish_position. |
+| 31 | `description: TARGET. Classified finishing position.` | Plain-English meaning of the column. |
+| 32 | `- name: points` | The column points. |
+| 33 | `description: TARGET. Points scored.` | Plain-English meaning of the column. |
+| 34 | `- name: is_win` | The column is_win. |
+| 35 | `description: TARGET. True when the driver won.` | Plain-English meaning of the column. |
+| 36 | `- name: is_podium` | The column is_podium. |
+| 37 | `description: TARGET. True when the driver finished in the top three.` | Plain-English meaning of the column. |
+| 38 | `tests: [not_null]` | Must never be empty. |
+| 39 | `- name: is_points_finish` | The column is_points_finish. |
+| 40 | `description: TARGET. True when the driver scored points.` | Plain-English meaning of the column. |
+| 41 | `- name: is_dnf` | The column is_dnf. |
+| 42 | `description: TARGET. True when the driver did not finish.` | Plain-English meaning of the column. |
+| 43 | `tests: [not_null]` | Must never be empty. |
+| 44 | `- name: finish_class` | The column finish_class. |
+| 45 | `description: Class of the finish status, such as finished, incident or mechanical. Not to be used as an input.` | Plain-English meaning of the column. |
+| 46 | `- name: is_dnf_mechanical` | The column is_dnf_mechanical. |
+| 47 | `description: TARGET. True for a mechanical failure.` | Plain-English meaning of the column. |
+| 48 | `- name: is_dnf_incident` | The column is_dnf_incident. |
+| 49 | `description: TARGET. True for an incident retirement such as a crash or collision.` | Plain-English meaning of the column. |
+| 50 | `- name: grid_position` | The column grid_position. |
+| 51 | `description: Starting grid position. 0 means a pit lane start.` | Plain-English meaning of the column. |
+| 52 | `- name: is_pit_lane_start` | The column is_pit_lane_start. |
+| 53 | `description: True when the driver started from the pit lane.` | Plain-English meaning of the column. |
+| 54 | `- name: qualifying_position` | The column qualifying_position. |
+| 55 | `description: Position achieved in qualifying.` | Plain-English meaning of the column. |
+| 56 | `- name: gap_to_pole_seconds` | The column gap_to_pole_seconds. |
+| 57 | `description: Q3 gap to pole in seconds. Empty if the driver did not reach Q3.` | Plain-English meaning of the column. |
+| 58 | `- name: reached_q3` | The column reached_q3. |
+| 59 | `description: True when the driver reached Q3.` | Plain-English meaning of the column. |
+| 60 | `- name: start_compound` | The column start_compound. |
+| 61 | `description: Tyre compound on lap 1. Known at the start of the race.` | Plain-English meaning of the column. |
+| 62 | `- name: start_tyre_age_laps` | The column start_tyre_age_laps. |
+| 63 | `description: Age of the starting tyre set in laps. Above 1 means used tyres.` | Plain-English meaning of the column. |
+| 64 | `- name: championship_points_before_race` | The column championship_points_before_race. |
+| 65 | `description: Driver championship points before this race.` | Plain-English meaning of the column. |
+| 66 | `- name: championship_position_before_race` | The column championship_position_before_race. |
+| 67 | `description: Driver championship position before this race.` | Plain-English meaning of the column. |
+| 68 | `- name: driver_avg_finish_last5` | The column driver_avg_finish_last5. |
+| 69 | `description: Driver average finishing position over the previous 5 races. Empty for early races.` | Plain-English meaning of the column. |
+| 70 | `- name: driver_avg_points_last5` | The column driver_avg_points_last5. |
+| 71 | `description: Driver average points over the previous 5 races.` | Plain-English meaning of the column. |
+| 72 | `- name: driver_dnf_rate_last10` | The column driver_dnf_rate_last10. |
+| 73 | `description: Share of the driver previous 10 races that ended in a DNF.` | Plain-English meaning of the column. |
+| 74 | `- name: driver_avg_finish_at_circuit_history` | The column driver_avg_finish_at_circuit_history. |
+| 75 | `description: Driver average finishing position at this circuit in earlier seasons.` | Plain-English meaning of the column. |
+| 76 | `- name: team_avg_points_last5` | The column team_avg_points_last5. |
+| 77 | `description: Team average points per driver over the previous 5 races.` | Plain-English meaning of the column. |
+| 78 | `- name: team_dnf_rate_last10` | The column team_dnf_rate_last10. |
+| 79 | `description: Share of the team cars that did not finish in the previous 10 races.` | Plain-English meaning of the column. |
+| 80 | `- name: circuit_dnf_rate_history` | The column circuit_dnf_rate_history. |
+| 81 | `description: Average DNF rate at this circuit in earlier seasons.` | Plain-English meaning of the column. |
+| 82 | `- name: circuit_positions_gained_history` | The column circuit_positions_gained_history. |
+| 83 | `description: Average places gained from start to finish at this circuit in earlier seasons.` | Plain-English meaning of the column. |
+| 84 | `- name: race_had_rain` | The column race_had_rain. |
+| 85 | `description: True when rain was recorded during the race. Stands in for a forecast.` | Plain-English meaning of the column. |
+| 86 | `- name: race_avg_track_temp_c` | The column race_avg_track_temp_c. |
+| 87 | `description: Average track temperature during the race in degrees Celsius.` | Plain-English meaning of the column. |
+| 88 | `- name: race_avg_air_temp_c` | The column race_avg_air_temp_c. |
+| 89 | `description: Average air temperature during the race in degrees Celsius.` | Plain-English meaning of the column. |
+| 90 | `- name: race_avg_wind_speed_ms` | The column race_avg_wind_speed_ms. |
+| 91 | `description: Average wind speed during the race in metres per second.` | Plain-English meaning of the column. |
+| 92 | `- name: race_avg_humidity_pct` | The column race_avg_humidity_pct. |
+| 93 | `description: Average relative humidity during the race in percent.` | Plain-English meaning of the column. |
+| 94 | `- name: is_ground_effect_era` | The column is_ground_effect_era. |
+| 95 | `description: True for seasons from 2022, after the regulation change.` | Plain-English meaning of the column. |
+
+## 55. Leakage test: assert_no_lookahead_in_driver_form.sql
+
+**File:** `dbt/tests/assert_no_lookahead_in_driver_form.sql`
+
+A safety net for the most common machine learning mistake: leaking the future into the features. A driver's very first race has no earlier races, so its form feature must be empty. If it is not, something is looking ahead.
+
+```sql
+  1  select
+  2      f.result_id,
+  3      f.driver_id,
+  4      f.race_id
+  5  from {{ ref('ml_pre_race_features') }} as f
+  6  where f.driver_avg_finish_last5 is not null
+  7    and not exists (
+  8        select 1
+  9        from {{ ref('ml_pre_race_features') }} as earlier
+ 10        where earlier.driver_id = f.driver_id
+ 11          and earlier.race_id < f.race_id
+ 12    )
+```
+
+| Line | Code | What it does |
+|---:|---|---|
+| 1 | `select` | The query returns any row that breaks the rule. |
+| 2 | `f.result_id,` | Identify the offending row. |
+| 3 | `f.driver_id,` | (continued) |
+| 4 | `f.race_id` | (continued) |
+| 5 | `from {{ ref('ml_pre_race_features') }} as f` | From the ML feature table. |
+| 6 | `where f.driver_avg_finish_last5 is not null` | Rows where the 5-race form feature has a value... |
+| 7 | `and not exists (` | ...but for which NOT EXISTS (a subquery that finds no rows) an earlier race for the same driver. |
+| 8 | `select 1` | The subquery selects a dummy value, because only whether any row exists matters. |
+| 9 | `from {{ ref('ml_pre_race_features') }} as earlier` | From the same table, called earlier. |
+| 10 | `where earlier.driver_id = f.driver_id` | Same driver, earlier race. |
+| 11 | `and earlier.race_id < f.race_id` | (continued) |
+| 12 | `)` | Ends the subquery. A driver's first race must have empty form features. If any has a value, the window frame leaks the future and the test fails. |
+
+## 56. Terminal commands you have used
 
 | Command | What it does |
 |---|---|
@@ -3939,7 +5579,7 @@ Checks coverage: does every race in the warehouse have lap data? Written as a wa
 | `caffeinate -i python script.py` | Keeps your Mac awake while a long script runs. Without it, the Mac may sleep and the download stalls. |
 | `python -c "..."` | Runs a one-line Python command without making a file. Handy for quick checks. |
 
-## 47. Reusable patterns: doing the next one on your own
+## 57. Reusable patterns: doing the next one on your own
 
 ### A. Add a new API extractor
 
@@ -3984,7 +5624,7 @@ Checks coverage: does every race in the warehouse have lap data? Written as a wa
 4. Read the first red error lines, not the last ones.
 5. Make it smaller: run on one season, or one model with dbt run --select stg_results.
 
-## 48. Problems you hit and what they taught
+## 58. Problems you hit and what they taught
 
 | What you saw | Why it happened | Fix |
 |---|---|---|
@@ -3999,14 +5639,15 @@ Checks coverage: does every race in the warehouse have lap data? Written as a wa
 | dbt deprecation warning on relationships tests | Newer dbt wants test settings nested under arguments. | Add the arguments: level (done in schema.yml above). |
 | dbt/.user.yml was committed | dbt writes a local anonymous-id file. | Add it to .gitignore and run git rm --cached dbt/.user.yml. |
 
-## 49. Data model
+## 59. Data model
 
 The star schema design is in [data-model.md](data-model.md).
 
 ![Star schema](data-model.png)
 
-## 50. Change log
+## 60. Change log
 
+- **5 Dec 2026:** Version 7. Analysis layer: tyre degradation, finish status classes, teammate battles, race summary report. Adds the ml_pre_race_features table with a lookahead leakage test.
 - **5 Dec 2026:** Version 6. FastF1 transformations: four staging models and five new facts (fct_laps, fct_stints, fct_weather, fct_race_control_events, fct_track_status), plus a warn-level coverage test.
 - **5 Dec 2026:** Version 5. Phase 2 verified (18 models, 101 tests passing). Adds the FastF1 extractor and loader (laps, tyres, weather, race control, track status). Staging models come after the first load.
 - **5 Dec 2026:** Version 4. Phase 2 transformations: five staging models, the lap_time_to_seconds macro, and four new facts (fct_qualifying, fct_pit_stops, fct_driver_standings, fct_constructor_standings) with tests.

@@ -14,3 +14,12 @@ models:
     marts:
       +materialized: table
       +schema: marts
+    intermediate:
+      +materialized: view
+      +schema: intermediate
+    ml:
+      +materialized: table
+      +schema: ml
+
+vars:
+  fuel_effect_seconds_per_lap: 0.035

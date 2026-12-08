@@ -1,0 +1,74 @@
+[
+  {
+    "label": "all features",
+    "chosen_model": "logistic",
+    "test_rows": 944,
+    "test_dnf_rate": 0.1059322033898305,
+    "validation_log_loss": {
+      "logistic": 0.3945,
+      "gradient_boosting": 0.3969
+    },
+    "model": {
+      "log_loss": 0.3448,
+      "brier": 0.0961,
+      "roc_auc": 0.5749,
+      "pr_auc": 0.1288
+    },
+    "team_dnf_rate_baseline": {
+      "log_loss": 0.3701,
+      "brier": 0.1013,
+      "roc_auc": 0.494,
+      "pr_auc": 0.1051
+    },
+    "constant_baseline": {
+      "log_loss": 0.3481,
+      "brier": 0.0971,
+      "roc_auc": 0.5,
+      "pr_auc": 0.1059
+    },
+    "log_loss_gap_vs_constant_95ci": [
+      -0.011,
+      0.0068
+    ],
+    "log_loss_gap_vs_team_baseline_95ci": [
+      -0.0484,
+      -0.0045
+    ]
+  },
+  {
+    "label": "without weather",
+    "chosen_model": "logistic",
+    "test_rows": 944,
+    "test_dnf_rate": 0.1059322033898305,
+    "validation_log_loss": {
+      "logistic": 0.3939,
+      "gradient_boosting": 0.407
+    },
+    "model": {
+      "log_loss": 0.3451,
+      "brier": 0.0962,
+      "roc_auc": 0.5752,
+      "pr_auc": 0.1276
+    },
+    "team_dnf_rate_baseline": {
+      "log_loss": 0.3701,
+      "brier": 0.1013,
+      "roc_auc": 0.494,
+      "pr_auc": 0.1051
+    },
+    "constant_baseline": {
+      "log_loss": 0.3481,
+      "brier": 0.0971,
+      "roc_auc": 0.5,
+      "pr_auc": 0.1059
+    },
+    "log_loss_gap_vs_constant_95ci": [
+      -0.0118,
+      0.0082
+    ],
+    "log_loss_gap_vs_team_baseline_95ci": [
+      -0.0491,
+      -0.0036
+    ]
+  }
+]

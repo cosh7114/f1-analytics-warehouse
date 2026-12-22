@@ -8,3 +8,4 @@ logs/
 .user.yml
 .DS_Store
 *.zip
+f1_superset.duckdb
